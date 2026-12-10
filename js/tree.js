@@ -112,7 +112,7 @@ export function previewKind(name, size) {
   if (AUDIOS.includes(ext) && size <= MEDIA_LIMIT) return 'audio';
   if (size > PART_SIZE) return null;
   if (ext === 'pdf') return 'pdf';
-  if (ext === 'docx') return 'docx';
+  if (ext === 'docx' || ext === 'doc') return ext;
   if (IMAGES.includes(ext)) return 'image';
   return TEXTS.includes(ext) && size <= MB ? 'text' : null;
 }

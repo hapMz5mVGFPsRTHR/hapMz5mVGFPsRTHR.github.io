@@ -3,7 +3,7 @@
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
 import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
 import { parseMarkdown } from './markdown.js';
-import { parseDocx } from './docx.js';
+import { docParagraphs } from './doc.js';
 import { createKeyFile, unlock } from './lock.js';
 
 const ICONS = {
@@ -47,6 +47,13 @@ const FILE_ICONS = {
 const DRAG = 'application/x-ablage-pfade';
 const DRAG_TAB = 'application/x-ablage-tab';
 const MAX_GROUPS = 4;
+const VIEWER = new URL('../viewer.html', import.meta.url).href;
+
+// Lädt ein klassisches Skript aus vendor/ erst, wenn es gebraucht wird.
+const scripts = new Map();
+const loadScript = name => scripts.get(name) ?? scripts.set(name, new Promise((resolve, reject) => document.head.append(el('script', {
+  src: new URL('../vendor/' + name, import.meta.url).href, onload: resolve, onerror: () => reject(new Error('Die Vorschau konnte nicht geladen werden. Bitte die Seite neu laden.')),
+})))).get(name);
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -352,7 +359,7 @@ export function startApp(client, root) {
       if (!file || view.key !== viewKey(file)) dropView(id);
     }
 
-    swap(tree, branch(''));
+    swap(tree, branch(''), ...selectionBar());
 
     const parents = [];
     if (path && !query) for (let p = parentOf(path); ; p = parentOf(p)) {
@@ -484,7 +491,7 @@ export function startApp(client, root) {
   function branch(folder) {
     const { folders, files } = listFolder(items, folder);
     const link = (target, name, iconName, isFolder) => {
-      const node = button(iconName, name, { className: 'link', title: name, 'data-key': target, ...entry(target, isFolder) });
+      const node = button(selected.has(target) ? 'check' : iconName, name, { className: 'link', title: name, 'data-key': target, ...entry(target, isFolder) });
       if (target === path) node.setAttribute('aria-current', 'page');
       if (selected.has(target)) node.classList.add('selected');
       return node;
@@ -496,7 +503,7 @@ export function startApp(client, root) {
         type: 'button', className: 'toggle', 'data-key': 'toggle ' + target, 'aria-expanded': String(isOpen), 'aria-label': `Inhalt von ${name}`,
         onclick: () => {
           if (!expanded.delete(target)) expanded.add(target);
-          swap(tree, branch(''));
+          swap(tree, branch(''), ...selectionBar());
         },
       }, icon('chevron'));
       return el('li', {}, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder', true)), ...(isOpen ? [branch(target)] : []));
@@ -504,6 +511,16 @@ export function startApp(client, root) {
     const fileEntry = item => el('li', {}, el('div', { className: 'row' }, link(item.path, item.name, iconFor(extension(item.name)), false)));
     return el('ul', {}, ...folders.map(folderEntry), ...files.map(fileEntry));
   }
+
+  // Unten in der linken Leiste: was ausgewählt ist, mit den Aktionen dazu.
+  const selectionBar = () => (selected.size ? [el('div', { className: 'chosen' },
+    el('strong', { textContent: `${selected.size} ausgewählt` }),
+    button('move', 'Verschieben', { 'data-key': 'chosen move', disabled: busy, onclick: () => move([...selected]) }),
+    button('remove', 'Löschen', { 'data-key': 'chosen remove', disabled: busy, onclick: () => remove([...selected]) }),
+    iconButton('close', 'Auswahl aufheben', { 'data-key': 'chosen close', onclick: () => {
+      selected.clear();
+      render();
+    } }))] : []);
 
   const checkbox = (target, name) => el('input', {
     type: 'checkbox', className: 'pick', checked: selected.has(target), 'data-key': 'pick ' + target, 'aria-label': `„${name}“ auswählen`,
@@ -589,8 +606,16 @@ export function startApp(client, root) {
       const text = await blob.text();
       mine.node = ext === 'md' ? el('article', {}, ...parseMarkdown(text).map(fromMarkdown)) : el('pre', { tabIndex: 0, textContent: text });
     } else if (kind === 'docx') {
-      mine.node = el('article', {}, el('p', { className: 'hint', textContent: 'Vereinfachte Vorschau ohne Bilder und Layout. Für das Original bitte herunterladen.' }),
-        ...(await parseDocx(new Uint8Array(await blob.arrayBuffer()))).map(fromMarkdown));
+      // Abgeschotteter Rahmen (nur Skripte, fremder Ursprung): Er bekommt die Datei, sonst nichts von der Seite.
+      const frame = el('iframe', { src: VIEWER, sandbox: 'allow-scripts', title: item.name });
+      const data = await blob.arrayBuffer();
+      frame.onload = () => frame.contentWindow.postMessage(data, '*');
+      mine.node = el('div', { className: 'frame doc' }, frame);
+    } else if (kind === 'doc') {
+      await loadScript('cfb.js');
+      const paragraphs = docParagraphs(new Uint8Array(await blob.arrayBuffer()), globalThis.CFB);
+      mine.node = el('article', {}, el('p', { className: 'hint', textContent: 'Alte Word-Datei: nur der Text, ohne Formatierung und Bilder.' }),
+        ...paragraphs.map(text => el('p', { textContent: text })));
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
       // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.
