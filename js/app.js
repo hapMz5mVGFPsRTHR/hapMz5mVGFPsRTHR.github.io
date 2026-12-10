@@ -134,7 +134,7 @@ export function startApp(client, root) {
   let anchor = null; // Ausgangspunkt für Umschalt-Klick
 
   const menuButton = el('button', { type: 'button', className: 'menu', 'aria-label': 'Ordner anzeigen', 'aria-expanded': 'false', 'aria-controls': 'tree', onclick: () => showMenu(!menuOpen()) }, icon('menu'));
-  const searchBox = el('input', { type: 'search', placeholder: 'Suchen, z. B. SE Games', 'aria-label': 'Dateien suchen' });
+  const searchBox = el('input', { type: 'search', placeholder: 'Suchen', 'aria-label': 'Dateien suchen' });
   const picker = el('input', { type: 'file', multiple: true, hidden: true });
   const uploadButton = button('upload', 'Hochladen', { className: 'primary', onclick: () => picker.click() });
   const folderButton = button('add', 'Neuer Ordner', { className: 'new', 'aria-label': 'Neuer Ordner', onclick: newFolder });
@@ -727,7 +727,11 @@ export function startApp(client, root) {
     } else if (kind === 'docx') {
       const { nodes, urls } = await parseDocx(new Uint8Array(await blob.arrayBuffer()));
       mine.urls = urls;
-      mine.node = el('div', { className: 'paper' }, ...nodes.map(fromMarkdown));
+      mine.node = el('div', {},
+        el('div', { className: 'doc-hint' },
+          el('p', { textContent: 'Vereinfachte Ansicht: Schriftarten, Seitenumbrüche, Kopf- und Fußzeilen fehlen. Für das Original herunterladen und in Word, LibreOffice oder Google Docs öffnen.' }),
+          button('download', 'Herunterladen', { onclick: () => download(item) })),
+        el('div', { className: 'paper' }, ...nodes.map(fromMarkdown)));
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
       // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.

@@ -146,7 +146,9 @@ h1:focus { outline: none; }
 dialog { width: min(32rem, calc(100vw - 2rem)); }
 
 /* Word-Dateien: wie ein Blatt Papier */
-.content > .paper { max-width: 52rem; padding: 3rem 3.5rem; border-radius: .25rem; background: #fff; color: #1a1a1a; box-shadow: 0 1px 4px rgb(0 0 0 / .3); font-family: Calibri, Carlito, "Segoe UI", sans-serif; line-height: 1.45; overflow-wrap: anywhere; }
+.doc-hint { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; max-width: 52rem; margin-bottom: 1rem; padding: .75rem 1rem; border: 1px dashed var(--line); border-radius: .75rem; }
+.doc-hint p { flex: 1 1 18rem; margin: 0; color: var(--muted); font-size: .875rem; }
+.paper { max-width: 52rem; padding: 3rem 3.5rem; border-radius: .25rem; background: #fff; color: #1a1a1a; box-shadow: 0 1px 4px rgb(0 0 0 / .3); font-family: Calibri, Carlito, "Segoe UI", sans-serif; line-height: 1.45; overflow-wrap: anywhere; }
 .paper p, .paper li { margin: 0 0 .5rem; white-space: pre-wrap; }
 .paper :is(h2, h3, h4, h5, h6) { margin: 1rem 0 .5rem; line-height: 1.25; }
 .paper ul { padding-left: 1.5rem; list-style: disc; }
