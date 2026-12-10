@@ -1,7 +1,7 @@
 // Oberfläche: links der Ordnerbaum, in der Mitte Ordner oder Datei, rechts Aktionen und Dateitypen.
 // Dateinamen und Inhalte kommen nur als Text in die Seite, nie als HTML:
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
-import { ADMIN, KEEP, KEY_FILE, MB, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
+import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
 import { parseMarkdown } from './markdown.js';
 import { createKeyFile, unlock } from './lock.js';
 
@@ -12,6 +12,7 @@ const ICONS = {
   image: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 4M15 9h.01',
   code: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 5l-4 14',
   archive: 'M5 9h14v11H5zM3 4h18v5H3zM10 13h4',
+  media: 'M7 4l13 8-13 8z',
   chevron: 'M9 6l6 6-6 6',
   menu: 'M4 7h16M4 12h16M4 17h16',
   lock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4',
@@ -22,10 +23,16 @@ const ICONS = {
   move: 'M4 12h14M13 7l5 5-5 5M21 5v14',
   remove: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5',
 };
-const IMAGE_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+const MIME = {
+  pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  svg: 'image/svg+xml', bmp: 'image/bmp', avif: 'image/avif', mp4: 'video/mp4', m4v: 'video/mp4', webm: 'video/webm',
+  ogv: 'video/ogg', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg',
+  opus: 'audio/ogg', m4a: 'audio/mp4', aac: 'audio/aac', flac: 'audio/flac',
+};
 const FILE_ICONS = {
   pdf: ['pdf'],
-  image: [...Object.keys(IMAGE_TYPES), 'svg'],
+  image: IMAGES,
+  media: [...VIDEOS, ...AUDIOS],
   code: ['java', 'js', 'ts', 'py', 'c', 'cpp', 'h', 'cs', 'json', 'xml', 'html', 'css'],
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'jar'],
 };
@@ -57,6 +64,7 @@ const note = (text, ...more) => el('div', { className: 'note' }, el('p', { textC
 const iconFor = ext => Object.keys(FILE_ICONS).find(k => FILE_ICONS[k].includes(ext)) ?? 'file';
 const typeLabel = ext => (ext ? ext.toUpperCase() : 'Ohne Endung');
 const countFiles = n => `${n} ${n === 1 ? 'Datei' : 'Dateien'}`;
+const contents = ({ folders, files }) => [folders.length && `${folders.length} Ordner`, files.length && countFiles(files.length)].filter(Boolean).join(' · ') || 'leer';
 // Der unsichtbare Ordner .admin heißt auf der Seite „Admin“.
 const pretty = path => path.replace(/^\.admin(?=\/|$)/, 'Admin');
 const label = path => baseName(pretty(path));
@@ -88,9 +96,11 @@ export function startApp(client, root) {
   let path = ''; // geöffneter Ordner oder geöffnete Datei
   let type = null; // gewählter Dateityp
   let view = null; // Vorschau der geöffneten Datei
+  let deep = false; // Dateitypen auch aus Unterordnern
   let busy = false;
   let sayTimer;
   const expanded = new Set();
+  const asText = new Set(); // Dateien, die jemand als Text sehen wollte
 
   const menuButton = el('button', { type: 'button', className: 'menu', 'aria-label': 'Ordner anzeigen', 'aria-expanded': 'false', 'aria-controls': 'tree', onclick: () => showMenu(!menuOpen()) }, icon('menu'));
   const searchBox = el('input', { type: 'search', placeholder: 'Suchen, z. B. SE Games', 'aria-label': 'Dateien suchen' });
@@ -99,6 +109,7 @@ export function startApp(client, root) {
   const folderButton = button('add', 'Neuer Ordner', { className: 'new', 'aria-label': 'Neuer Ordner', onclick: newFolder });
   const adminButton = el('button', { type: 'button', className: 'admin', onclick: toggleAdmin }, icon('lock'));
   const tree = el('nav', { id: 'tree', 'aria-label': 'Ordner' });
+  const sizer = el('div', { className: 'sizer', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Breite der Ordnerleiste', title: 'Ziehen, um die Breite zu ändern' });
   const crumbs = el('nav', { className: 'crumbs', 'aria-label': 'Pfad' });
   const title = el('h1', { tabIndex: -1 });
   const body = el('div', { className: 'body' });
@@ -109,8 +120,25 @@ export function startApp(client, root) {
   root.classList.add('app');
   root.replaceChildren(
     el('header', {}, menuButton, el('button', { type: 'button', className: 'brand', textContent: 'Dateiablage', onclick: () => open('') }), searchBox, adminButton, folderButton, uploadButton, picker),
-    tree, page, el('div', { className: 'toast' }, status, progress),
+    tree, sizer, page, el('div', { className: 'toast' }, status, progress),
   );
+
+  // Breite der linken Leiste: ziehen oder Pfeiltasten. Gemerkt wird nur die Breite, nie der Schlüssel.
+  function setWidth(px) {
+    const width = Math.round(Math.min(Math.max(px, 160), innerWidth * 0.6));
+    root.style.setProperty('--tree', width + 'px');
+    localStorage.setItem('ablage-leiste', width);
+  }
+  if (localStorage.getItem('ablage-leiste')) setWidth(Number(localStorage.getItem('ablage-leiste')));
+  sizer.onpointerdown = event => {
+    sizer.setPointerCapture(event.pointerId);
+    sizer.onpointermove = move => setWidth(move.clientX - root.getBoundingClientRect().left);
+  };
+  sizer.onpointerup = () => (sizer.onpointermove = null);
+  sizer.onkeydown = event => {
+    const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
+    if (step) setWidth(tree.offsetWidth + step);
+  };
 
   const menuOpen = () => root.classList.contains('menu-open');
   function showMenu(show) {
@@ -157,14 +185,16 @@ export function startApp(client, root) {
       el('button', { type: 'button', 'data-key': p, textContent: p ? label(p) : 'Alle Bereiche', onclick: () => open(p) })));
     title.textContent = query ? `Suche nach „${query}“` : path ? label(path) : 'Alle Bereiche';
 
-    const scope = search(items, query).filter(i => query || !folder || i.path.startsWith(folder + '/'));
+    const inFolder = i => (deep ? !folder || i.path.startsWith(folder + '/') : parentOf(i.path) === folder);
+    const scope = search(items, query).filter(i => query || inFolder(i));
     const types = Map.groupBy(scope, i => extension(i.name));
     if (!types.has(type)) type = null;
 
     if (item && !query) showFile(item);
     else if (query || type !== null) showFiles(type === null ? scope : types.get(type));
     else showFolder(folder);
-    renderSide(query ? null : item, query ? '' : path, types);
+    const below = !query && search(items, '').some(i => (!folder || i.path.startsWith(folder + '/')) && parentOf(i.path) !== folder);
+    renderSide(query ? null : item, query ? '' : path, types, below);
   }
 
   function branch(folder) {
@@ -205,9 +235,8 @@ export function startApp(client, root) {
     const { folders, files } = listFolder(items, folder);
     const card = name => {
       const target = join(folder, name);
-      const count = items.filter(i => i.path.startsWith(target + '/') && i.name !== KEEP).length;
       return el('li', {}, el('button', { type: 'button', 'data-key': target, onclick: () => open(target) },
-        icon(target === ADMIN ? 'lock' : 'folder'), el('span', {}, label(target), el('small', { textContent: countFiles(count) }))));
+        icon(target === ADMIN ? 'lock' : 'folder'), el('span', {}, label(target), el('small', { textContent: contents(listFolder(items, target)) }))));
     };
     const parts = [];
     if (folders.length) parts.push(el('ul', { className: 'cards' }, ...folders.map(card)));
@@ -250,9 +279,16 @@ export function startApp(client, root) {
 
   async function loadView(item, mine) {
     const ext = extension(item.name);
-    const kind = previewKind(item.name, item.size);
+    const kind = asText.has(item.path) ? 'text' : previewKind(item.name, item.size);
     if (!kind || (kind === 'pdf' && navigator.pdfViewerEnabled === false)) {
-      mine.node = note('Diese Datei kann hier nicht angezeigt werden.', button('download', 'Herunterladen', { className: 'primary', onclick: () => download(item) }));
+      const showText = () => {
+        asText.add(item.path);
+        dropView();
+        render();
+      };
+      mine.node = note('Diese Datei kann hier nicht angezeigt werden.', el('div', { className: 'bar' },
+        button('download', 'Herunterladen', { className: 'primary', onclick: () => download(item) }),
+        ...(item.size <= MB ? [button('file', 'Als Text anzeigen', { onclick: showText })] : [])));
       return;
     }
     const blob = await client.download(item);
@@ -260,15 +296,18 @@ export function startApp(client, root) {
       const text = await blob.text();
       mine.node = ext === 'md' ? el('article', {}, ...parseMarkdown(text).map(fromMarkdown)) : el('pre', { tabIndex: 0, textContent: text });
     } else {
-      mine.url = URL.createObjectURL(new Blob([blob], { type: kind === 'pdf' ? 'application/pdf' : IMAGE_TYPES[ext] }));
-      mine.node = kind === 'pdf' ? el('iframe', { src: mine.url, title: item.name }) : el('img', { src: mine.url, alt: item.name });
+      mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
+      // PDF und Video stecken in einem Rahmen, den man an der Ecke größer und kleiner ziehen kann.
+      mine.node = kind === 'image' ? el('img', { src: mine.url, alt: item.name })
+        : kind === 'audio' ? el('audio', { src: mine.url, controls: true })
+        : el('div', { className: 'frame' }, kind === 'pdf' ? el('iframe', { src: mine.url, title: item.name }) : el('video', { src: mine.url, controls: true }));
     }
     mine.blob = blob;
   }
 
   // --- Rechte Spalte ---
 
-  function renderSide(item, target, types) {
+  function renderSide(item, target, types, below) {
     const section = (name, className, ...children) => el('section', { className }, el('h2', { textContent: name }), ...children);
     const action = (name, label, onclick) => button(name, label, { 'data-key': name, disabled: busy, onclick });
     const sections = [];
@@ -294,7 +333,16 @@ export function startApp(client, root) {
         render();
       },
     }, icon(iconFor(ext)), el('span', { textContent: typeLabel(ext) }), el('span', { className: 'size', textContent: types.get(ext).length }));
-    if (types.size) sections.push(section('Dateitypen', 'types', ...[...types.keys()].sort().map(typeButton)));
+    const deepBox = el('label', { className: 'deep' }, el('input', {
+      type: 'checkbox', checked: deep, 'data-key': 'deep',
+      onchange: event => {
+        deep = event.target.checked;
+        render();
+      },
+    }), 'Mit Unterordnern');
+    if (types.size || below || deep) sections.push(section('Dateitypen', 'types',
+      ...(below || deep ? [deepBox] : []),
+      ...(types.size ? [...types.keys()].sort().map(typeButton) : [el('p', { textContent: 'Keine Dateien direkt hier.' })])));
     swap(side, ...sections);
   }
 

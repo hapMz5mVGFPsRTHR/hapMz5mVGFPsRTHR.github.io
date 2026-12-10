@@ -10,8 +10,13 @@ export const ADMIN = '.admin';
 export const KEY_FILE = '.admin.key';
 export const isAdmin = path => path === ADMIN || path.startsWith(ADMIN + '/');
 
-const IMAGES = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
-const TEXTS = ['txt', 'md', 'java', 'js', 'ts', 'py', 'c', 'cpp', 'h', 'cs', 'json', 'xml', 'html', 'svg', 'css', 'csv'];
+// SVG als Bild: Im <img> führt der Browser keine eingebetteten Skripte aus.
+export const IMAGES = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'avif'];
+export const VIDEOS = ['mp4', 'm4v', 'webm', 'ogv', 'mov'];
+export const AUDIOS = ['mp3', 'wav', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'flac'];
+const TEXTS = ['txt', 'md', 'java', 'js', 'ts', 'py', 'c', 'cpp', 'h', 'cs', 'json', 'xml', 'html', 'css', 'csv'];
+// Videos und Musik lädt die Seite ganz in den Speicher, deshalb eine höhere, aber feste Grenze.
+const MEDIA_LIMIT = 200 * MB;
 
 const fold = s => s.normalize('NFC').toLowerCase();
 const byName = (a, b) => a.localeCompare(b, 'de', { numeric: true });
@@ -103,6 +108,8 @@ export function makeBatches(files) {
 
 export function previewKind(name, size) {
   const ext = extension(name);
+  if (VIDEOS.includes(ext) && size <= MEDIA_LIMIT) return 'video';
+  if (AUDIOS.includes(ext) && size <= MEDIA_LIMIT) return 'audio';
   if (size > PART_SIZE) return null;
   if (ext === 'pdf') return 'pdf';
   if (IMAGES.includes(ext)) return 'image';

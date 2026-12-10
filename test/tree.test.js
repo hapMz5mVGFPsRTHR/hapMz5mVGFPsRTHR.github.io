@@ -52,7 +52,11 @@ test('Gruppen', () => {
 test('Vorschau', () => {
   assert.equal(previewKind('a.PDF', 1), 'pdf');
   assert.equal(previewKind('a.jpg', 1), 'image');
-  assert.equal(previewKind('a.svg', 1), 'text');
+  assert.equal(previewKind('a.svg', 1), 'image');
+  assert.equal(previewKind('a.gif', 1), 'image');
+  assert.equal(previewKind('a.MP4', 30 * MB), 'video');
+  assert.equal(previewKind('a.mp3', 1), 'audio');
+  assert.equal(previewKind('a.webm', 201 * MB), null);
   assert.equal(previewKind('a.html', 1), 'text');
   assert.equal(previewKind('a.zip', 1), null);
   assert.equal(previewKind('a.pdf', 26 * MB), null);
