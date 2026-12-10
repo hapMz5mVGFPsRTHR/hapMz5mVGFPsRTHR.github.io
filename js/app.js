@@ -16,6 +16,8 @@ const ICONS = {
   archive: 'M5 9h14v11H5zM3 4h18v5H3zM10 13h4',
   media: 'M7 4l13 8-13 8z',
   chevron: 'M9 6l6 6-6 6',
+  expand: 'M7 7l5 5 5-5M7 13l5 5 5-5',
+  collapse: 'M7 11l5-5 5 5M7 17l5-5 5 5',
   menu: 'M4 7h16M4 12h16M4 17h16',
   lock: 'M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4',
   add: 'M3 6h6l2 2h10v11H3zM12 11v5M9.5 13.5h5',
@@ -469,7 +471,7 @@ export function startApp(client, root) {
       if (!file || view.key !== viewKey(file)) dropView(id);
     }
 
-    swap(tree, branch(''), ...selectionBar());
+    fillTree();
 
     const parents = [];
     if (path && !query) for (let p = parentOf(path); ; p = parentOf(p)) {
@@ -582,6 +584,16 @@ export function startApp(client, root) {
     } else swap(group.content, ...content);
   }
 
+  const fillTree = () => swap(tree, el('div', { className: 'tree-tools' },
+    iconButton('expand', 'Alle Ordner aufklappen', { 'data-key': 'expand all', onclick: () => {
+      allFolders(items).forEach(f => expanded.add(f));
+      fillTree();
+    } }),
+    iconButton('collapse', 'Alle Ordner zuklappen', { 'data-key': 'collapse all', onclick: () => {
+      expanded.clear();
+      fillTree();
+    } })), branch(''), ...selectionBar());
+
   function branch(folder) {
     const { folders, files } = listFolder(items, folder);
     const link = (target, name, iconName, isFolder) => {
@@ -597,7 +609,7 @@ export function startApp(client, root) {
         type: 'button', className: 'toggle', 'data-key': 'toggle ' + target, 'aria-expanded': String(isOpen), 'aria-label': `Inhalt von ${name}`,
         onclick: () => {
           if (!expanded.delete(target)) expanded.add(target);
-          swap(tree, branch(''), ...selectionBar());
+          fillTree();
         },
       }, icon('chevron'));
       return el('li', {}, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder', true)), ...(isOpen ? [branch(target)] : []));
@@ -611,6 +623,7 @@ export function startApp(client, root) {
     el('strong', { textContent: `${selected.size} ausgewählt` }),
     button('move', 'Verschieben', { 'data-key': 'chosen move', disabled: busy, onclick: () => move([...selected]) }),
     button('remove', 'Löschen', { 'data-key': 'chosen remove', disabled: busy, onclick: () => remove([...selected]) }),
+    button('split', 'Daneben öffnen', { 'data-key': 'chosen split', title: 'In einer neuen Ansicht rechts öffnen. Tipp: Tabs und Dateien lassen sich auch an jeden Rand einer Ansicht ziehen.', onclick: () => openIn(focus, 'right', [...selected]) }),
     iconButton('close', 'Auswahl aufheben', { 'data-key': 'chosen close', onclick: () => {
       selected.clear();
       render();
@@ -726,6 +739,7 @@ export function startApp(client, root) {
     if (selected.size) sections.push(section(`${selected.size} ausgewählt`, 'actions',
       action('move', 'Verschieben', () => move([...selected])),
       action('remove', 'Löschen', () => remove([...selected])),
+      action('split', 'Daneben öffnen', () => openIn(focus, 'right', [...selected])),
       action('close', 'Auswahl aufheben', () => {
         selected.clear();
         render();
@@ -737,7 +751,8 @@ export function startApp(client, root) {
       ...(item ? [el('p', { textContent: `${typeLabel(extension(item.name))}, ${formatSize(realSize(item))}` }), action('download', 'Herunterladen', () => download(item))] : []),
       action('rename', 'Umbenennen', () => rename(target)),
       action('move', 'Verschieben', () => move([target])),
-      action('remove', 'Löschen', () => remove([target]))));
+      action('remove', 'Löschen', () => remove([target])),
+      action('split', 'Daneben öffnen', () => openIn(focus, 'right', [target]))));
     if (!item && focus.content.querySelector('.pick')) sections.push(section('Auswahl', 'actions',
       el('p', { textContent: 'Auch mit Strg-Klick und Umschalt-Klick.' }),
       action('check', 'Alle auswählen', () => {

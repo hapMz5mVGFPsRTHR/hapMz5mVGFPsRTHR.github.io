@@ -83,6 +83,9 @@ header button { flex: none; }
 /* Tiefe Ebenen rücken weniger ein, damit der Name des innersten Ordners lesbar bleibt. */
 #tree ul ul ul ul { margin-left: .375rem; padding-left: .25rem; }
 #tree button { min-height: 2.125rem; border: 0; background: none; }
+#tree .tree-tools { display: flex; justify-content: flex-end; gap: .25rem; margin: -.5rem 0 .25rem; }
+#tree .tree-tools button { width: 2rem; min-height: 2rem; padding: 0; color: var(--muted); }
+#tree .tree-tools button:hover { color: var(--text); }
 .row { position: relative; display: flex; margin-bottom: 1px; }
 .row .link { flex: 1; min-width: 0; justify-content: flex-start; padding: 0 .5rem 0 1.75rem; }
 .row .link:hover { background: var(--hover) !important; }
