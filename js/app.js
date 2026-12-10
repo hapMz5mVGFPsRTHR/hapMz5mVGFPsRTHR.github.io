@@ -305,12 +305,14 @@ export function startApp(client, root) {
     render();
   }
 
-  // Umschalt-Klick: alles zwischen dem zuletzt gewählten und diesem Eintrag, in der Reihenfolge auf dem Bildschirm.
-  function selectRange(target, node) {
+  // Umschalt-Klick wie im Explorer: alles zwischen dem zuletzt angeklickten und diesem Eintrag, in der Reihenfolge auf dem Bildschirm.
+  // Ohne Strg ersetzt der Bereich die Auswahl, mit Strg (oder per Kästchen) kommt er dazu.
+  function selectRange(target, node, add) {
     const order = [...node.closest('nav, .content').querySelectorAll('[data-path]')].map(n => n.getAttribute('data-path'));
     const from = order.indexOf(anchor);
     const to = order.indexOf(target);
     if (from < 0) return toggleSelect(target);
+    if (!add) selected.clear();
     order.slice(Math.min(from, to), Math.max(from, to) + 1).forEach(p => selected.add(p));
     render();
   }
@@ -321,11 +323,13 @@ export function startApp(client, root) {
     const props = {
       'data-path': target,
       onclick: event => {
+        if (event.shiftKey) return selectRange(target, event.currentTarget, event.ctrlKey || event.metaKey);
         if (event.ctrlKey || event.metaKey) return toggleSelect(target);
-        if (event.shiftKey) return selectRange(target, event.currentTarget);
         open(target);
+        anchor = target;
       },
-      onmousedown: event => event.button === 1 && event.preventDefault(),
+      // Mittelklick soll nicht scrollen, Umschalt-Klick keinen Text markieren.
+      onmousedown: event => (event.button === 1 || event.shiftKey) && event.preventDefault(),
       onauxclick: event => {
         if (event.button !== 1) return;
         event.preventDefault();
@@ -635,7 +639,7 @@ export function startApp(client, root) {
 
   const checkbox = (target, name) => el('input', {
     type: 'checkbox', className: 'pick', checked: selected.has(target), 'data-key': 'pick ' + target, 'aria-label': `„${name}“ auswählen`,
-    onchange: () => toggleSelect(target),
+    onclick: event => (event.shiftKey ? selectRange(target, event.currentTarget, true) : toggleSelect(target)),
   });
 
   function fileRow(item, showPath) {
