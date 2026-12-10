@@ -496,6 +496,7 @@ export function startApp(client, root) {
       renderGroup(group, group === focus ? focused : file ? showFile(file, tab) : showFolder(tab.path));
     }
     const top = renderLayout(layout);
+    top.style.flexGrow = 1;
     if (body.firstChild !== top || body.children.length !== 1) body.replaceChildren(top);
     root.classList.toggle('multi', !layout.tabs);
 
@@ -516,6 +517,9 @@ export function startApp(client, root) {
     if (node.tabs) return node.el;
     node.el ??= el('div');
     node.el.className = 'split ' + node.split;
+    // Anteile summieren sich immer zur Zahl der Kinder: Unter 1 ließe der Browser Platz frei (nach Schließen von Ansichten).
+    const sum = node.children.reduce((total, child) => total + child.size, 0);
+    for (const child of node.children) child.size *= node.children.length / sum;
     const wanted = node.children.flatMap((child, i) => {
       const box = renderLayout(child);
       box.style.flexGrow = child.size;
