@@ -263,38 +263,55 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       setBlobs(repo, await readTree(repo, tree));
     },
 
+    // from: ein Pfad (mit neuem Namen) oder mehrere Pfade (behalten ihren Namen). Pro Repo ein Commit.
     async move(from, parent, name) {
-      const target = join(parent, cleanName(name));
-      if (target === from) return;
-      if (target.startsWith(from + '/')) throw new Error('Ein Ordner kann nicht in sich selbst verschoben werden.');
-      // Sonst lägen unverschlüsselte Dateien im Admin-Bereich oder verschlüsselte außerhalb.
-      if (isAdmin(from) !== isAdmin(target)) throw new Error('In den Admin-Bereich hinein und aus ihm heraus geht es nur über Herunterladen und neu Hochladen.');
+      const many = Array.isArray(from);
+      // Was in einem ebenfalls gewählten Ordner liegt, zieht mit dem Ordner um.
+      const list = many ? from.filter(f => !from.some(o => f.startsWith(o + '/'))) : [from];
+      const moves = list.map(f => ({ from: f, target: join(parent, cleanName(many ? baseName(f) : name)) })).filter(m => m.target !== m.from);
+      for (const { from, target } of moves) {
+        if (target.startsWith(from + '/')) throw new Error('Ein Ordner kann nicht in sich selbst verschoben werden.');
+        // Sonst lägen unverschlüsselte Dateien im Admin-Bereich oder verschlüsselte außerhalb.
+        if (isAdmin(from) !== isAdmin(target)) throw new Error('In den Admin-Bereich hinein und aus ihm heraus geht es nur über Herunterladen und neu Hochladen.');
+      }
       const repos = await cached();
-      const mine = belongsTo(from);
-      const isFile = repos.some(r => r.items.some(i => i.path === from));
+      for (const m of moves) {
+        m.mine = belongsTo(m.from);
+        m.isFile = repos.some(r => r.items.some(i => i.path === m.from));
+        if (!repos.some(r => r.blobs.some(m.mine))) throw gone(m.from);
+      }
+      const mine = b => moves.some(m => m.mine(b));
       const affected = repos.filter(r => r.blobs.some(mine));
-      if (!affected.length) throw gone(from);
       // Vorab geprüft und fest: Bei mehreren Repos ist das Ziel nach dem ersten Commit schon da.
       const others = new Map(affected.map(r => [r, otherItems(repos, r).filter(i => !mine(i))]));
       for (const repo of affected) {
         await commit(repo, 'Verschieben', blobs => {
           const taken = takenPaths([...others.get(repo), ...toItems(repo.full_name, blobs.filter(b => !mine(b)))]);
-          if (!isFile && isTaken(target, taken)) throw new Error(`„${baseName(target)}“ gibt es schon.`);
-          const path = uniquePath(target, taken);
-          const found = blobs.filter(mine);
-          if (!found.length) throw gone(from);
-          return found.flatMap(b => [{ path: path + b.path.slice(from.length), sha: b.sha }, { path: b.path, sha: null }]);
+          const changes = moves.flatMap(({ from, target, mine, isFile }) => {
+            const found = blobs.filter(mine);
+            if (!found.length) return [];
+            if (!isFile && isTaken(target, taken)) throw new Error(`„${baseName(target)}“ gibt es schon.`);
+            const path = uniquePath(target, taken);
+            taken.push(path);
+            return found.flatMap(b => [{ path: path + b.path.slice(from.length), sha: b.sha }, { path: b.path, sha: null }]);
+          });
+          if (!changes.length) throw gone(moves[0].from);
+          return changes;
         });
       }
     },
 
+    // path: ein Pfad oder mehrere. Pro Repo ein Commit.
     async remove(path) {
-      const affected = (await cached()).filter(r => r.blobs.some(belongsTo(path)));
-      if (!affected.length) throw gone(path);
-      for (const repo of affected) {
+      const list = [path].flat();
+      const mine = b => list.some(p => belongsTo(p)(b));
+      const repos = await cached();
+      const missing = list.find(p => !repos.some(r => r.blobs.some(belongsTo(p))));
+      if (missing !== undefined) throw gone(missing);
+      for (const repo of repos.filter(r => r.blobs.some(mine))) {
         await commit(repo, 'Löschen', blobs => {
-          const found = blobs.filter(belongsTo(path));
-          if (!found.length) throw gone(path);
+          const found = blobs.filter(mine);
+          if (!found.length) throw gone(list[0]);
           return found.map(b => ({ path: b.path, sha: null }));
         });
       }

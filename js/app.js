@@ -1,14 +1,16 @@
-// Oberfläche: links der Ordnerbaum, in der Mitte Ordner oder Datei, rechts Aktionen und Dateitypen.
+// Oberfläche: links der Ordnerbaum, in der Mitte Tabs (auch nebeneinander), rechts Aktionen und Dateitypen.
 // Dateinamen und Inhalte kommen nur als Text in die Seite, nie als HTML:
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
 import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
 import { parseMarkdown } from './markdown.js';
+import { parseDocx } from './docx.js';
 import { createKeyFile, unlock } from './lock.js';
 
 const ICONS = {
   folder: 'M3 6h6l2 2h10v11H3z',
   file: 'M6 3h8l4 4v14H6zM14 3v4h4',
   pdf: 'M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6',
+  word: 'M6 3h8l4 4v14H6zM14 3v4h4M8.5 11l1.5 6 2-4.5 2 4.5 1.5-6',
   image: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 4M15 9h.01',
   code: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 5l-4 14',
   archive: 'M5 9h14v11H5zM3 4h18v5H3zM10 13h4',
@@ -22,6 +24,10 @@ const ICONS = {
   rename: 'M4 20l1-4L16 5l3 3L8 19zM14 7l3 3',
   move: 'M4 12h14M13 7l5 5-5 5M21 5v14',
   remove: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5',
+  plus: 'M12 5v14M5 12h14',
+  close: 'M6 6l12 12M18 6L6 18',
+  split: 'M4 4h16v16H4zM12 4v16',
+  check: 'M5 12l5 5 9-10',
 };
 const MIME = {
   pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
@@ -31,11 +37,16 @@ const MIME = {
 };
 const FILE_ICONS = {
   pdf: ['pdf'],
+  word: ['docx', 'doc', 'odt', 'rtf'],
   image: IMAGES,
   media: [...VIDEOS, ...AUDIOS],
   code: ['java', 'js', 'ts', 'py', 'c', 'cpp', 'h', 'cs', 'json', 'xml', 'html', 'css'],
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'jar'],
 };
+// Eigene Ziehdaten, damit Verschieben und Tab-Ziehen nicht mit Datei-Uploads verwechselt werden.
+const DRAG = 'application/x-ablage-pfade';
+const DRAG_TAB = 'application/x-ablage-tab';
+const MAX_GROUPS = 4;
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -60,6 +71,7 @@ function icon(name) {
 }
 
 const button = (name, label, props) => el('button', { type: 'button', ...props }, icon(name), el('span', { textContent: label }));
+const iconButton = (name, label, props) => el('button', { type: 'button', title: label, 'aria-label': label, ...props }, icon(name));
 const note = (text, ...more) => el('div', { className: 'note' }, el('p', { textContent: text }), ...more);
 const iconFor = ext => Object.keys(FILE_ICONS).find(k => FILE_ICONS[k].includes(ext)) ?? 'file';
 const typeLabel = ext => (ext ? ext.toUpperCase() : 'Ohne Endung');
@@ -71,6 +83,7 @@ const label = path => baseName(pretty(path));
 // Jedes verschlüsselte Teil ist 28 Byte größer (Zufallswert und Prüfsumme).
 const realSize = item => item.size - (isAdmin(item.path) ? 28 * item.blobs.length : 0);
 const passwordField = (name, autocomplete) => el('input', { type: 'password', required: true, autocomplete, 'aria-label': name });
+const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B';
@@ -88,19 +101,36 @@ function swap(box, ...nodes) {
   if (key !== null) [...box.querySelectorAll('[data-key]')].find(n => n.getAttribute('data-key') === key)?.focus();
 }
 
+// Ziehgriff: meldet die Mausposition, solange gezogen wird. Pointer-Capture, damit ein PDF darunter die Maus nicht schluckt.
+function dragHandle(node, onMove) {
+  node.onpointerdown = event => {
+    event.preventDefault();
+    node.setPointerCapture(event.pointerId);
+    node.onpointermove = onMove;
+  };
+  node.onpointerup = () => (node.onpointermove = null);
+  return node;
+}
+
 export function startApp(client, root) {
   let all = null; // alles von GitHub
   let items = null; // davon sichtbar: ohne Passwort nichts aus dem Admin-Bereich
   let lock = null; // offener Admin-Bereich
   let keySha = null; // Stand der Schlüsseldatei beim Öffnen
-  let path = ''; // geöffneter Ordner oder geöffnete Datei
+  let path = ''; // was im gewählten Tab offen ist: Ordner oder Datei
   let type = null; // gewählter Dateityp
-  let view = null; // Vorschau der geöffneten Datei
   let deep = false; // Dateitypen auch aus Unterordnern
   let busy = false;
   let sayTimer;
+  let nextId = 1;
+  // Ansichten nebeneinander, jede mit eigenen Tabs. Ein Tab ist wie ein Browser-Tab: ein Ordner oder eine Datei.
+  const groups = [{ tabs: [{ id: 0, path: '' }], active: 0, size: 1 }];
+  let focus = 0;
+  const views = new Map(); // Vorschau je Tab
   const expanded = new Set();
   const asText = new Set(); // Dateien, die jemand als Text sehen wollte
+  const selected = new Set();
+  let anchor = null; // Ausgangspunkt für Umschalt-Klick
 
   const menuButton = el('button', { type: 'button', className: 'menu', 'aria-label': 'Ordner anzeigen', 'aria-expanded': 'false', 'aria-controls': 'tree', onclick: () => showMenu(!menuOpen()) }, icon('menu'));
   const searchBox = el('input', { type: 'search', placeholder: 'Suchen, z. B. SE Games', 'aria-label': 'Dateien suchen' });
@@ -110,11 +140,12 @@ export function startApp(client, root) {
   const adminButton = el('button', { type: 'button', className: 'admin', onclick: toggleAdmin }, icon('lock'));
   const tree = el('nav', { id: 'tree', 'aria-label': 'Ordner' });
   const sizer = el('div', { className: 'sizer', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Breite der Ordnerleiste', title: 'Ziehen, um die Breite zu ändern' });
+  const sideSizer = el('div', { className: 'sizer side-sizer', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Breite der rechten Spalte', title: 'Ziehen, um die rechte Spalte breiter, schmaler oder ganz zu zu machen. Doppelklick: auf oder zu.' });
   const crumbs = el('nav', { className: 'crumbs', 'aria-label': 'Pfad' });
   const title = el('h1', { tabIndex: -1 });
   const body = el('div', { className: 'body' });
   const side = el('aside', { 'aria-label': 'Aktionen und Dateitypen' });
-  const page = el('main', {}, el('div', { className: 'head' }, crumbs, title), side, body);
+  const page = el('main', {}, el('div', { className: 'head' }, crumbs, title), sideSizer, side, body);
   const status = el('p', { className: 'status', role: 'status' });
   const progress = el('progress', { hidden: true, max: 1, 'aria-label': 'Fortschritt' });
   root.classList.add('app');
@@ -123,22 +154,29 @@ export function startApp(client, root) {
     tree, sizer, page, el('div', { className: 'toast' }, status, progress),
   );
 
-  // Breite der linken Leiste: ziehen oder Pfeiltasten. Gemerkt wird nur die Breite, nie der Schlüssel.
-  function setWidth(px) {
-    const width = Math.round(Math.min(Math.max(px, 160), innerWidth * 0.6));
-    root.style.setProperty('--tree', width + 'px');
-    localStorage.setItem('ablage-leiste', width);
+  // Breiten der Leisten: ziehen oder Pfeiltasten. Gemerkt werden nur Breiten, nie der Schlüssel.
+  function setWidth(name, px, min, max) {
+    const width = Math.round(clamp(px, min, max));
+    root.style.setProperty(name, width + 'px');
+    if (name === '--aside') root.classList.toggle('side-closed', width === 0);
+    localStorage.setItem('ablage' + name, width);
   }
-  if (localStorage.getItem('ablage-leiste')) setWidth(Number(localStorage.getItem('ablage-leiste')));
-  sizer.onpointerdown = event => {
-    sizer.setPointerCapture(event.pointerId);
-    sizer.onpointermove = move => setWidth(move.clientX - root.getBoundingClientRect().left);
-  };
-  sizer.onpointerup = () => (sizer.onpointermove = null);
+  const treeWidth = px => setWidth('--tree', px, 160, innerWidth * 0.6);
+  // Unter 80 px klappt die rechte Spalte ganz zu, dann hat eine Vorschau die volle Breite.
+  const sideWidth = px => setWidth('--aside', px < 80 ? 0 : px, 0, innerWidth * 0.4);
+  if (localStorage.getItem('ablage--tree')) treeWidth(Number(localStorage.getItem('ablage--tree')));
+  if (localStorage.getItem('ablage--aside')) sideWidth(Number(localStorage.getItem('ablage--aside')));
+  dragHandle(sizer, event => treeWidth(event.clientX - root.getBoundingClientRect().left));
+  dragHandle(sideSizer, event => sideWidth(page.getBoundingClientRect().right - parseFloat(getComputedStyle(page).paddingRight) - event.clientX));
   sizer.onkeydown = event => {
     const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
-    if (step) setWidth(tree.offsetWidth + step);
+    if (step) treeWidth(tree.offsetWidth + step);
   };
+  sideSizer.onkeydown = event => {
+    const step = { ArrowLeft: 16, ArrowRight: -16 }[event.key];
+    if (step) sideWidth((root.classList.contains('side-closed') ? 64 : side.offsetWidth) + step);
+  };
+  sideSizer.ondblclick = () => sideWidth(root.classList.contains('side-closed') ? 208 : 0);
 
   const menuOpen = () => root.classList.contains('menu-open');
   function showMenu(show) {
@@ -153,16 +191,151 @@ export function startApp(client, root) {
     if (text && !isError && !busy) sayTimer = setTimeout(() => say(''), 5000);
   };
 
+  // --- Tabs ---
+
+  const activeTab = group => group.tabs.find(t => t.id === group.active);
+  const current = () => activeTab(groups[focus]);
+  const fileAt = p => items?.find(i => i.path === p);
+  const exists = p => !p || items.some(i => i.path === p || i.path.startsWith(p + '/'));
+
+  function addTab(index, target) {
+    const group = groups[index];
+    const tab = { id: nextId++, path: target };
+    group.tabs.splice(group.tabs.indexOf(activeTab(group)) + 1, 0, tab);
+    group.active = tab.id;
+    focus = index;
+    return tab;
+  }
+
+  // Nimmt einen Tab heraus. Eine leere Ansicht verschwindet, die letzte behält einen Tab.
+  function takeTab(index, id) {
+    const group = groups[index];
+    const at = group.tabs.findIndex(t => t.id === id);
+    const [tab] = group.tabs.splice(at, 1);
+    if (!group.tabs.length) {
+      if (groups.length > 1) {
+        groups.splice(index, 1);
+        if (focus >= index && focus > 0) focus--;
+      } else addTab(index, '');
+    } else if (group.active === id) group.active = group.tabs[Math.max(0, at - 1)].id;
+    return tab;
+  }
+
+  function showTab(index, id) {
+    groups[index].active = id;
+    focus = index;
+    selected.clear();
+    type = null;
+    searchBox.value = '';
+    render();
+  }
+
+  function closeTab(index, id) {
+    dropView(id);
+    takeTab(index, id);
+    selected.clear();
+    render();
+  }
+
+  // Verschiebt einen Tab in eine andere Ansicht, oder mit to = groups.length in eine neue rechts daneben.
+  function moveTab(from, id, to) {
+    if (to === groups.length) {
+      if (groups.length >= MAX_GROUPS) return say(`Mehr als ${MAX_GROUPS} Ansichten nebeneinander gehen nicht.`, true);
+      groups.push({ tabs: [], active: null, size: 1 });
+    }
+    if (from === to) return showTab(to, id);
+    const target = groups[to];
+    const tab = takeTab(from, id);
+    target.tabs.push(tab);
+    target.active = tab.id;
+    focus = groups.indexOf(target);
+    selected.clear();
+    render();
+  }
+
+  function split() {
+    if (groups.length >= MAX_GROUPS) return say(`Mehr als ${MAX_GROUPS} Ansichten nebeneinander gehen nicht.`, true);
+    groups.splice(focus + 1, 0, { tabs: [], active: null, size: 1 });
+    addTab(focus + 1, path);
+    selected.clear();
+    render();
+  }
+
+  // --- Auswahl ---
+
+  function toggleSelect(target) {
+    if (!selected.delete(target)) selected.add(target);
+    anchor = target;
+    render();
+  }
+
+  // Umschalt-Klick: alles zwischen dem zuletzt gewählten und diesem Eintrag, in der Reihenfolge auf dem Bildschirm.
+  function selectRange(target, node) {
+    const order = [...node.closest('nav, .content').querySelectorAll('[data-path]')].map(n => n.getAttribute('data-path'));
+    const from = order.indexOf(anchor);
+    const to = order.indexOf(target);
+    if (from < 0) return toggleSelect(target);
+    order.slice(Math.min(from, to), Math.max(from, to) + 1).forEach(p => selected.add(p));
+    render();
+  }
+
+  const canDrop = event => !busy && (event.dataTransfer.types.includes(DRAG) || event.dataTransfer.types.includes('Files'));
+
+  // Klick öffnet, Strg-Klick wählt aus, Umschalt-Klick wählt einen Bereich, Mittelklick öffnet in neuem Tab.
+  // Ziehen verschiebt; Ordner nehmen Gezogenes und Dateien vom Rechner an.
+  function entry(target, isFolder) {
+    const props = {
+      'data-path': target,
+      draggable: true,
+      onclick: event => {
+        if (event.ctrlKey || event.metaKey) return toggleSelect(target);
+        if (event.shiftKey) return selectRange(target, event.currentTarget);
+        open(target);
+      },
+      onmousedown: event => event.button === 1 && event.preventDefault(),
+      onauxclick: event => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        open(target, false, true);
+      },
+      ondragstart: event => {
+        event.dataTransfer.setData(DRAG, JSON.stringify(selected.has(target) ? [...selected] : [target]));
+        event.dataTransfer.effectAllowed = 'copyMove';
+      },
+    };
+    return isFolder ? { ...props, ...dropTarget(target) } : props;
+  }
+
+  function dropTarget(folder) {
+    return {
+      ondragover: event => {
+        if (!canDrop(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.classList.add('target');
+      },
+      ondragleave: event => event.currentTarget.classList.remove('target'),
+      ondrop: event => {
+        event.currentTarget.classList.remove('target');
+        if (!canDrop(event)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        root.classList.remove('drop');
+        const moving = event.dataTransfer.getData(DRAG);
+        if (moving) moveItems(JSON.parse(moving), folder);
+        else dropFiles(event, folder);
+      },
+    };
+  }
+
   // --- Anzeige ---
 
-  const openItem = () => items?.find(i => i.path === path);
-  const currentFolder = () => (openItem() ? parentOf(path) : path);
-
   function render() {
-    while (items && path && !items.some(i => i.path === path || i.path.startsWith(path + '/'))) path = parentOf(path);
+    for (const group of groups) for (const tab of group.tabs) while (items && !exists(tab.path)) tab.path = parentOf(tab.path);
+    path = current().path;
     const query = searchBox.value.trim();
-    const item = openItem();
-    const folder = currentFolder();
+    const item = fileAt(path);
+    const folder = item ? parentOf(path) : path;
 
     folderButton.disabled = busy || !items || Boolean(query);
     uploadButton.disabled = busy || !items || Boolean(query) || !folder;
@@ -172,7 +345,12 @@ export function startApp(client, root) {
     adminButton.setAttribute('aria-label', adminButton.title);
     adminButton.setAttribute('aria-pressed', String(Boolean(lock)));
     if (!items) return;
-    if (!item) dropView();
+    for (const p of selected) if (!exists(p)) selected.delete(p);
+    for (const [id, view] of views) {
+      const tab = groups.flatMap(g => g.tabs).find(t => t.id === id);
+      const file = tab && fileAt(tab.path);
+      if (!file || view.key !== viewKey(file)) dropView(id);
+    }
 
     swap(tree, branch(''));
 
@@ -182,7 +360,7 @@ export function startApp(client, root) {
       if (!p) break;
     }
     swap(crumbs, ...parents.map(p =>
-      el('button', { type: 'button', 'data-key': p, textContent: p ? label(p) : 'Alle Bereiche', onclick: () => open(p) })));
+      el('button', { type: 'button', 'data-key': p, textContent: p ? label(p) : 'Alle Bereiche', onclick: () => open(p), ...dropTarget(p) })));
     title.textContent = query ? `Suche nach „${query}“` : path ? label(path) : 'Alle Bereiche';
 
     const inFolder = i => (deep ? !folder || i.path.startsWith(folder + '/') : parentOf(i.path) === folder);
@@ -190,18 +368,125 @@ export function startApp(client, root) {
     const types = Map.groupBy(scope, i => extension(i.name));
     if (!types.has(type)) type = null;
 
-    if (item && !query) showFile(item);
-    else if (query || type !== null) showFiles(type === null ? scope : types.get(type));
-    else showFolder(folder);
+    const focused = item && !query ? showFile(item, current())
+      : query || type !== null ? showFiles(type === null ? scope : types.get(type))
+        : showFolder(folder);
+    groups.forEach((group, index) => {
+      const tab = activeTab(group);
+      const file = fileAt(tab.path);
+      renderGroup(group, index, index === focus ? focused : file ? showFile(file, tab) : showFolder(tab.path));
+    });
+    const wanted = groups.flatMap((g, i) => (i ? [g.sizer, g.el] : [g.el]));
+    // Nur bei Änderung neu einhängen, sonst lädt ein PDF jedes Mal neu.
+    if (body.children.length !== wanted.length || wanted.some((n, i) => body.children[i] !== n)) body.replaceChildren(...wanted);
+    root.classList.toggle('split', groups.length > 1);
+
     const below = !query && search(items, '').some(i => (!folder || i.path.startsWith(folder + '/')) && parentOf(i.path) !== folder);
     renderSide(query ? null : item, query ? '' : path, types, below);
   }
 
+  function makeGroup(group) {
+    group.bar = el('div', { className: 'tabs' });
+    group.content = el('div', { className: 'content' });
+    group.el = el('section', { className: 'pane' }, group.bar, group.content);
+    // Ein Tab lässt sich auf eine andere Ansicht ziehen; Dateien und Ordner auf die Tab-Leiste öffnen dort einen Tab.
+    const accepts = event => event.dataTransfer.types.includes(DRAG_TAB) || (event.dataTransfer.types.includes(DRAG) && group.bar.contains(event.target));
+    group.el.ondragover = event => {
+      if (!accepts(event)) return;
+      event.preventDefault();
+      group.el.classList.add('target');
+    };
+    group.el.ondragleave = event => !group.el.contains(event.relatedTarget) && group.el.classList.remove('target');
+    group.el.ondrop = event => {
+      group.el.classList.remove('target');
+      if (!accepts(event)) return;
+      event.preventDefault();
+      const to = groups.indexOf(group);
+      const tab = event.dataTransfer.getData(DRAG_TAB);
+      if (tab) {
+        const [from, id] = JSON.parse(tab);
+        return moveTab(from, id, to);
+      }
+      for (const p of JSON.parse(event.dataTransfer.getData(DRAG))) addTab(to, p);
+      selected.clear();
+      render();
+    };
+    // Ein Klick in eine andere Ansicht wählt sie zuerst aus. Capture: Das Ereignis erreicht sein Ziel trotzdem.
+    group.el.addEventListener('click', () => {
+      const at = groups.indexOf(group);
+      if (at !== focus) showTab(at, group.active);
+    }, true);
+    group.sizer = dragHandle(el('div', { className: 'pane-sizer', role: 'separator', 'aria-orientation': 'vertical', title: 'Ziehen, um die Breite zu ändern' }), event => {
+      const at = groups.indexOf(group);
+      const left = groups[at - 1];
+      const box = left.el.getBoundingClientRect();
+      const total = box.width + group.el.getBoundingClientRect().width;
+      const share = clamp(event.clientX - box.left, 160, total - 160) / total;
+      const sum = left.size + group.size;
+      left.size = sum * share;
+      group.size = sum - left.size;
+      left.el.style.flexGrow = left.size;
+      group.el.style.flexGrow = group.size;
+    });
+  }
+
+  function renderGroup(group, index, content) {
+    if (!group.el) makeGroup(group);
+    group.el.classList.toggle('focused', index === focus);
+    group.el.style.flexGrow = group.size;
+    const tabs = group.tabs.map(tab => {
+      const name = tab.path ? label(tab.path) : 'Alle Bereiche';
+      const file = fileAt(tab.path);
+      return el('div', { className: 'tab', draggable: true, ondragstart: event => event.dataTransfer.setData(DRAG_TAB, JSON.stringify([groups.indexOf(group), tab.id])) },
+        el('button', {
+          type: 'button', className: 'tab-name', title: pretty(tab.path) || name, 'data-key': 'tab ' + tab.id, 'aria-current': String(tab.id === group.active),
+          onclick: () => showTab(groups.indexOf(group), tab.id),
+          onmousedown: event => event.button === 1 && event.preventDefault(),
+          onauxclick: event => event.button === 1 && closeTab(groups.indexOf(group), tab.id),
+        }, icon(file ? iconFor(extension(file.name)) : tab.path === ADMIN ? 'lock' : 'folder'), el('span', { textContent: name })),
+        iconButton('close', `Tab „${name}“ schließen`, { className: 'tab-close', 'data-key': 'close ' + tab.id, onclick: () => closeTab(groups.indexOf(group), tab.id) }));
+    });
+    swap(group.bar, ...tabs,
+      iconButton('plus', 'Neuer Tab', {
+        className: 'tab-add', 'data-key': 'add',
+        onclick: () => {
+          addTab(groups.indexOf(group), activeTab(group).path);
+          render();
+        },
+      }),
+      iconButton('split', 'Rechts daneben öffnen (Tabs lassen sich auch hierher ziehen)', {
+        className: 'tab-split', 'data-key': 'split',
+        onclick: () => {
+          focus = groups.indexOf(group);
+          split();
+        },
+        ondragover: event => {
+          if (!event.dataTransfer.types.includes(DRAG_TAB)) return;
+          event.preventDefault();
+          event.stopPropagation();
+        },
+        ondrop: event => {
+          const tab = event.dataTransfer.getData(DRAG_TAB);
+          if (!tab) return;
+          event.preventDefault();
+          event.stopPropagation();
+          group.el.classList.remove('target');
+          const [from, id] = JSON.parse(tab);
+          moveTab(from, id, groups.length);
+        },
+      }));
+    // Eine fertige Vorschau nur einsetzen, wenn sie neu ist, sonst lädt ein PDF jedes Mal neu.
+    if (content.length === 1 && content[0].classList.contains('preview')) {
+      if (group.content.firstChild !== content[0] || group.content.children.length !== 1) group.content.replaceChildren(content[0]);
+    } else swap(group.content, ...content);
+  }
+
   function branch(folder) {
     const { folders, files } = listFolder(items, folder);
-    const link = (target, name, iconName) => {
-      const node = button(iconName, name, { className: 'link', title: name, 'data-key': target, onclick: () => open(target) });
+    const link = (target, name, iconName, isFolder) => {
+      const node = button(iconName, name, { className: 'link', title: name, 'data-key': target, ...entry(target, isFolder) });
       if (target === path) node.setAttribute('aria-current', 'page');
+      if (selected.has(target)) node.classList.add('selected');
       return node;
     };
     const folderEntry = name => {
@@ -214,29 +499,34 @@ export function startApp(client, root) {
           swap(tree, branch(''));
         },
       }, icon('chevron'));
-      return el('li', {}, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder')), ...(isOpen ? [branch(target)] : []));
+      return el('li', {}, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder', true)), ...(isOpen ? [branch(target)] : []));
     };
-    const fileEntry = item => el('li', {}, el('div', { className: 'row' }, link(item.path, item.name, iconFor(extension(item.name)))));
+    const fileEntry = item => el('li', {}, el('div', { className: 'row' }, link(item.path, item.name, iconFor(extension(item.name)), false)));
     return el('ul', {}, ...folders.map(folderEntry), ...files.map(fileEntry));
   }
+
+  const checkbox = (target, name) => el('input', {
+    type: 'checkbox', className: 'pick', checked: selected.has(target), 'data-key': 'pick ' + target, 'aria-label': `„${name}“ auswählen`,
+    onchange: () => toggleSelect(target),
+  });
 
   function fileRow(item, showPath) {
     const name = el('span', { textContent: item.name });
     if (showPath) name.append(el('small', { textContent: pretty(parentOf(item.path)).replaceAll('/', ' › ') }));
-    return el('li', {}, el('button', { type: 'button', 'data-key': item.path, onclick: () => open(item.path) },
-      icon(iconFor(extension(item.name))), name, el('span', { className: 'size', textContent: formatSize(realSize(item)) })));
+    return el('li', { className: selected.has(item.path) ? 'selected' : '' }, checkbox(item.path, item.name),
+      el('button', { type: 'button', 'data-key': item.path, ...entry(item.path, false) },
+        icon(iconFor(extension(item.name))), name, el('span', { className: 'size', textContent: formatSize(realSize(item)) })));
   }
 
-  function showFiles(files) {
-    swap(body, files.length ? el('ul', { className: 'files' }, ...files.map(f => fileRow(f, true))) : note('Nichts gefunden.'));
-  }
+  const showFiles = files => [files.length ? el('ul', { className: 'files' }, ...files.map(f => fileRow(f, true))) : note('Nichts gefunden.')];
 
   function showFolder(folder) {
     const { folders, files } = listFolder(items, folder);
     const card = name => {
       const target = join(folder, name);
-      return el('li', {}, el('button', { type: 'button', 'data-key': target, onclick: () => open(target) },
-        icon(target === ADMIN ? 'lock' : 'folder'), el('span', {}, label(target), el('small', { textContent: contents(listFolder(items, target)) }))));
+      return el('li', { className: selected.has(target) ? 'selected' : '' }, checkbox(target, label(target)),
+        el('button', { type: 'button', 'data-key': target, ...entry(target, true) },
+          icon(target === ADMIN ? 'lock' : 'folder'), el('span', {}, label(target), el('small', { textContent: contents(listFolder(items, target)) }))));
     };
     const parts = [];
     if (folders.length) parts.push(el('ul', { className: 'cards' }, ...folders.map(card)));
@@ -244,38 +534,42 @@ export function startApp(client, root) {
     if (!parts.length) parts.push(note(folder
       ? 'Dieser Ordner ist leer. Zieh Dateien hierher oder klick auf „Hochladen“.'
       : 'Noch nichts da. Leg zuerst einen Ordner an, zum Beispiel „SE“.'));
-    swap(body, ...parts);
+    return parts;
   }
 
-  // --- Datei in der Mitte ---
+  // --- Datei in einem Tab ---
 
-  const viewKey = item => JSON.stringify([item.path, item.blobs.map(b => b.sha)]);
+  const viewKey = item => JSON.stringify([item.path, item.blobs.map(b => b.sha), asText.has(item.path)]);
 
-  function dropView() {
+  function dropView(id) {
+    const view = views.get(id);
     if (view?.url) URL.revokeObjectURL(view.url);
-    view = null;
+    views.delete(id);
   }
 
-  function showFile(item) {
-    if (view?.key !== viewKey(item)) {
-      dropView();
+  function showFile(item, tab) {
+    if (views.get(tab.id)?.key !== viewKey(item)) {
+      dropView(tab.id);
       const mine = { key: viewKey(item), node: note('Wird geladen …') };
-      view = mine;
+      views.set(tab.id, mine);
       loadView(item, mine).catch(error => {
         const retry = () => {
-          dropView();
+          dropView(tab.id);
           render();
         };
         mine.node = note(error.message, el('button', { type: 'button', textContent: 'Noch einmal versuchen', onclick: retry }));
       }).then(() => {
-        // Inzwischen kann schon etwas anderes geöffnet sein.
-        if (view === mine) render();
+        mine.node.classList.add('preview');
+        // Inzwischen kann der Tab schon etwas anderes zeigen.
+        if (views.get(tab.id) === mine) render();
         else if (mine.url) URL.revokeObjectURL(mine.url);
       });
     }
-    // Nur bei Änderung einsetzen, sonst lädt ein PDF jedes Mal neu.
-    if (body.firstChild !== view.node) body.replaceChildren(view.node);
+    return [views.get(tab.id).node];
   }
+
+  // Dieselbe Datei in zwei Tabs wird nur einmal geladen.
+  const loaded = item => [...views.values()].find(v => v.key === viewKey(item) && v.blob)?.blob;
 
   async function loadView(item, mine) {
     const ext = extension(item.name);
@@ -283,7 +577,6 @@ export function startApp(client, root) {
     if (!kind || (kind === 'pdf' && navigator.pdfViewerEnabled === false)) {
       const showText = () => {
         asText.add(item.path);
-        dropView();
         render();
       };
       mine.node = note('Diese Datei kann hier nicht angezeigt werden.', el('div', { className: 'bar' },
@@ -291,13 +584,16 @@ export function startApp(client, root) {
         ...(item.size <= MB ? [button('file', 'Als Text anzeigen', { onclick: showText })] : [])));
       return;
     }
-    const blob = await client.download(item);
+    const blob = loaded(item) ?? await client.download(item);
     if (kind === 'text') {
       const text = await blob.text();
       mine.node = ext === 'md' ? el('article', {}, ...parseMarkdown(text).map(fromMarkdown)) : el('pre', { tabIndex: 0, textContent: text });
+    } else if (kind === 'docx') {
+      mine.node = el('article', {}, el('p', { className: 'hint', textContent: 'Vereinfachte Vorschau ohne Bilder und Layout. Für das Original bitte herunterladen.' }),
+        ...(await parseDocx(new Uint8Array(await blob.arrayBuffer()))).map(fromMarkdown));
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
-      // PDF und Video stecken in einem Rahmen, den man an der Ecke größer und kleiner ziehen kann.
+      // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.
       mine.node = kind === 'image' ? el('img', { src: mine.url, alt: item.name })
         : kind === 'audio' ? el('audio', { src: mine.url, controls: true })
         : el('div', { className: 'frame' }, kind === 'pdf' ? el('iframe', { src: mine.url, title: item.name }) : el('video', { src: mine.url, controls: true }));
@@ -311,16 +607,30 @@ export function startApp(client, root) {
     const section = (name, className, ...children) => el('section', { className }, el('h2', { textContent: name }), ...children);
     const action = (name, label, onclick) => button(name, label, { 'data-key': name, disabled: busy, onclick });
     const sections = [];
+    if (selected.size) sections.push(section(`${selected.size} ausgewählt`, 'actions',
+      action('move', 'Verschieben', () => move([...selected])),
+      action('remove', 'Löschen', () => remove([...selected])),
+      action('close', 'Auswahl aufheben', () => {
+        selected.clear();
+        render();
+      })));
     if (target === ADMIN) sections.push(section('Admin-Bereich', 'actions',
       el('p', { textContent: 'Alles hier ist mit dem Admin-Passwort verschlüsselt.' }),
       action('lock', 'Passwort ändern', changePassword)));
     else if (target) sections.push(section(item ? 'Datei' : 'Ordner', 'actions',
       ...(item ? [el('p', { textContent: `${typeLabel(extension(item.name))}, ${formatSize(realSize(item))}` }), action('download', 'Herunterladen', () => download(item))] : []),
       action('rename', 'Umbenennen', () => rename(target)),
-      action('move', 'Verschieben', () => move(target, !item)),
-      action('remove', 'Löschen', () => remove(target, !item))));
+      action('move', 'Verschieben', () => move([target])),
+      action('remove', 'Löschen', () => remove([target]))));
+    if (!item && groups[focus].content.querySelector('.pick')) sections.push(section('Auswahl', 'actions',
+      el('p', { textContent: 'Auch mit Strg-Klick und Umschalt-Klick.' }),
+      action('check', 'Alle auswählen', () => {
+        groups[focus].content.querySelectorAll('[data-path]').forEach(n => selected.add(n.getAttribute('data-path')));
+        render();
+      })));
 
-    const headings = item && view.node.matches('article') ? [...view.node.querySelectorAll('h2, h3')] : [];
+    const view = views.get(current().id);
+    const headings = item && view?.node.matches('article') ? [...view.node.querySelectorAll('h2, h3')] : [];
     if (headings.length > 1) sections.push(section('Auf dieser Seite', 'outline', ...headings.map((h, i) =>
       el('button', { type: 'button', className: h.localName, 'data-key': 'heading ' + i, textContent: h.textContent, onclick: () => h.scrollIntoView() }))));
 
@@ -346,26 +656,28 @@ export function startApp(client, root) {
     swap(side, ...sections);
   }
 
-  function open(target, fromHistory = false) {
+  function open(target, fromHistory = false, inNewTab = false) {
     if (!fromHistory && target !== path) history.pushState({ path: target }, '');
     const stayInTree = tree.contains(document.activeElement) && !menuOpen();
-    path = target;
+    if (inNewTab) addTab(focus, target);
+    else current().path = target;
     type = null;
+    selected.clear();
     searchBox.value = '';
-    for (let p = currentFolder(); p; p = parentOf(p)) expanded.add(p);
+    for (let p = fileAt(target) ? parentOf(target) : target; p; p = parentOf(p)) expanded.add(p);
     showMenu(false);
     if (!busy) say('');
     render();
-    page.scrollTop = 0;
+    groups[focus].content.scrollTop = 0;
     if (!stayInTree) title.focus({ preventScroll: true });
   }
 
-  // Nach einer Änderung dort weitermachen, wo das Geöffnete jetzt ist.
+  // Nach Umbenennen oder Verschieben zeigen alle Tabs dorthin, wo das Geöffnete jetzt ist.
   function follow(from, to) {
-    if (path !== from) return;
-    path = to;
+    for (const tab of groups.flatMap(g => g.tabs))
+      if (tab.path === from || tab.path.startsWith(from + '/')) tab.path = to + tab.path.slice(from.length);
     for (let p = parentOf(to); p; p = parentOf(p)) expanded.add(p);
-    history.replaceState({ path }, '');
+    history.replaceState({ path: current().path }, '');
   }
 
   // --- Vorgänge ---
@@ -408,19 +720,24 @@ export function startApp(client, root) {
     render();
   }
 
-  function upload(files) {
+  function upload(files, target = fileAt(path) ? parentOf(path) : path) {
     if (!files.length || busy) return;
-    const target = currentFolder();
     if (!target || searchBox.value.trim()) return say('Zum Hochladen zuerst einen Ordner öffnen.', true);
-    run('Wird hochgeladen …', async () => {
+    run(`Wird nach „${label(target)}“ hochgeladen …`, async () => {
       progress.value = 0;
       progress.hidden = false;
       const paths = await client.upload(files, target, (done, total) => {
         progress.value = total ? done / total : 1;
-        say(`Wird hochgeladen … ${formatSize(done)} von ${formatSize(total)}`);
+        say(`Wird nach „${label(target)}“ hochgeladen … ${formatSize(done)} von ${formatSize(total)}`);
       });
       return paths.length === 1 ? `„${baseName(paths[0])}“ ist hochgeladen.` : `${paths.length} Dateien sind hochgeladen.`;
     });
+  }
+
+  function dropFiles(event, target) {
+    if ([...event.dataTransfer.items].some(i => i.webkitGetAsEntry?.()?.isDirectory))
+      return say('Ganze Ordner gehen so nicht. Bitte die Dateien darin auswählen oder den Ordner als ZIP hochladen.', true);
+    upload([...event.dataTransfer.files], target);
   }
 
   function save(blob, name) {
@@ -430,8 +747,8 @@ export function startApp(client, root) {
   }
 
   function download(item) {
-    const loaded = view?.key === viewKey(item) && view.blob;
-    run(`„${item.name}“ wird geladen …`, async () => save(loaded || await client.download(item), item.name), { reload: false });
+    const blob = loaded(item);
+    run(`„${item.name}“ wird geladen …`, async () => save(blob || await client.download(item), item.name), { reload: false });
   }
 
   // Fragt nach und liefert den Wert des Feldes (ohne Feld: true) oder null bei Abbruch.
@@ -518,41 +835,59 @@ export function startApp(client, root) {
   }
 
   async function newFolder() {
-    const before = path;
-    const parent = currentFolder();
+    const tab = current();
+    const before = tab.path;
+    const parent = fileAt(before) ? parentOf(before) : before;
     const name = await ask({ title: 'Neuer Ordner', field: el('input', { required: true, 'aria-label': 'Name des Ordners' }), confirm: 'Anlegen' });
     if (name !== null) run('Ordner wird angelegt …', async () => {
       await client.createFolder(parent, name);
-      if (path === before) history.pushState({ path }, '');
-      follow(before, join(parent, cleanName(name)));
+      // Danach den neuen Ordner zeigen, wenn inzwischen niemand woanders hingegangen ist.
+      if (tab.path !== before) return;
+      tab.path = join(parent, cleanName(name));
+      history.pushState({ path: tab.path }, '');
+      for (let p = parent; p; p = parentOf(p)) expanded.add(p);
     }, { done: 'Ordner ist angelegt.' });
   }
 
-  const moveTo = (from, parent, name) => async () => {
-    await client.move(from, parent, name);
-    follow(from, join(parent, cleanName(name)));
-  };
-
   async function rename(path) {
     const name = await ask({ title: 'Umbenennen', field: el('input', { required: true, value: baseName(path), 'aria-label': 'Neuer Name' }), confirm: 'Umbenennen' });
-    if (name !== null) run('Wird umbenannt …', moveTo(path, parentOf(path), name), { done: 'Umbenannt.' });
+    if (name !== null) run('Wird umbenannt …', async () => {
+      await client.move(path, parentOf(path), name);
+      follow(path, join(parentOf(path), cleanName(name)));
+    }, { done: 'Umbenannt.' });
   }
 
-  async function move(path, isFolder) {
-    const targets = allFolders(items).filter(f => f !== parentOf(path) && f !== path && !f.startsWith(path + '/') && isAdmin(f) === isAdmin(path));
+  function moveItems(paths, target) {
+    if (paths.every(p => parentOf(p) === target)) return;
+    if (!target && paths.some(p => fileAt(p))) return say('Dateien brauchen einen Ordner. Bitte einen Ordner als Ziel wählen.', true);
+    const what = paths.length === 1 ? `„${label(paths[0])}“` : `${paths.length} Einträge`;
+    run(`${what} wird nach „${target ? label(target) : 'Alle Bereiche'}“ verschoben …`, async () => {
+      await client.move(paths, target);
+      for (const p of paths) follow(p, join(target, baseName(p)));
+      selected.clear();
+    }, { done: 'Verschoben.' });
+  }
+
+  async function move(paths) {
+    const blocked = f => paths.some(p => f === p || f.startsWith(p + '/') || isAdmin(f) !== isAdmin(p));
+    const targets = allFolders(items).filter(f => !blocked(f) && !paths.every(p => parentOf(p) === f));
     const options = targets.map(f => el('option', { value: f, textContent: pretty(f).replaceAll('/', ' › ') }));
-    if (isFolder && parentOf(path) && !isAdmin(path)) options.unshift(el('option', { value: '', textContent: 'Alle Bereiche (oberste Ebene)' }));
+    if (paths.every(p => !fileAt(p) && parentOf(p) && !isAdmin(p))) options.unshift(el('option', { value: '', textContent: 'Alle Bereiche (oberste Ebene)' }));
     if (!options.length) return say('Es gibt keinen anderen Ordner als Ziel.', true);
-    const target = await ask({ title: `„${baseName(path)}“ verschieben nach`, field: el('select', { 'aria-label': 'Zielordner' }, ...options), confirm: 'Verschieben' });
-    if (target !== null) run('Wird verschoben …', moveTo(path, target, baseName(path)), { done: 'Verschoben.' });
+    const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
+    const target = await ask({ title: `${what} verschieben nach`, field: el('select', { 'aria-label': 'Zielordner' }, ...options), confirm: 'Verschieben' });
+    if (target !== null) moveItems(paths, target);
   }
 
-  async function remove(path, isFolder) {
-    const count = items.filter(i => i.path.startsWith(path + '/') && i.name !== KEEP).length;
-    const text = isFolder ? `Der Ordner und alles darin wird für alle gelöscht (${countFiles(count)}).` : 'Die Datei wird für alle gelöscht.';
-    if (await ask({ title: `„${baseName(path)}“ löschen?`, text, confirm: 'Löschen', danger: true })) run('Wird gelöscht …', async () => {
-      await client.remove(path);
-      follow(path, parentOf(path));
+  async function remove(paths) {
+    const inside = items.filter(i => paths.some(p => i.path.startsWith(p + '/')) && i.name !== KEEP).length;
+    const files = paths.filter(p => fileAt(p)).length + inside;
+    const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
+    const text = paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird für alle gelöscht.' : `Das wird für alle gelöscht (${countFiles(files)}).`;
+    // Tabs mit Gelöschtem zeigen danach von selbst den nächsten Ordner darüber.
+    if (await ask({ title: `${what} löschen?`, text, confirm: 'Löschen', danger: true })) run('Wird gelöscht …', async () => {
+      await client.remove(paths);
+      selected.clear();
     }, { done: 'Gelöscht.' });
   }
 
@@ -568,7 +903,12 @@ export function startApp(client, root) {
     picker.value = '';
   };
   addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !menuOpen()) return;
+    if (event.key !== 'Escape') return;
+    if (selected.size && !document.querySelector('dialog[open]')) {
+      selected.clear();
+      render();
+    }
+    if (!menuOpen()) return;
     showMenu(false);
     menuButton.focus();
   });
@@ -583,9 +923,7 @@ export function startApp(client, root) {
   addEventListener('drop', event => {
     event.preventDefault();
     root.classList.remove('drop');
-    if ([...event.dataTransfer.items].some(i => i.webkitGetAsEntry?.()?.isDirectory))
-      return say('Ganze Ordner gehen so nicht. Bitte die Dateien darin auswählen oder den Ordner als ZIP hochladen.', true);
-    upload([...event.dataTransfer.files]);
+    if (event.dataTransfer.types.includes('Files')) dropFiles(event);
   });
   addEventListener('beforeunload', event => {
     if (!progress.hidden) event.preventDefault();

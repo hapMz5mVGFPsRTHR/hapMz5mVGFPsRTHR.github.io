@@ -131,6 +131,21 @@ test('Datei verschieben und umbenennen', async () => {
   assert.equal(await textOf(client, 'SE/h.zip'), 'g');
 });
 
+test('Mehreres auf einmal verschieben: ein Commit pro Repo', async () => {
+  const { gh, client } = setup({
+    'data-1': { 'SE/a.txt': 'a', 'SE/Alt/b.txt': 'b', 'SE/Alt/c.txt': 'c', 'TE/a.txt': 'alt' },
+    'data-2': { 'SE/Alt/d.txt': 'd' },
+  });
+  await client.load();
+  const before = gh.log.filter(l => l.startsWith('PATCH')).length;
+  // SE/Alt/b.txt liegt im ebenfalls gewählten Ordner und zieht mit ihm um.
+  await client.move(['SE/a.txt', 'SE/Alt', 'SE/Alt/b.txt'], 'TE');
+  assert.deepEqual(await paths(client), ['TE/Alt/b.txt', 'TE/Alt/c.txt', 'TE/Alt/d.txt', 'TE/a (2).txt', 'TE/a.txt']);
+  assert.equal(gh.log.filter(l => l.startsWith('PATCH')).length - before, 2);
+  await assert.rejects(client.move(['TE/a.txt', 'TE/Alt'], 'TE/Alt'), /in sich selbst/);
+  assert.equal(await textOf(client, 'TE/a.txt'), 'alt');
+});
+
 test('Verbotene Ordner-Ziele ändern nichts', async () => {
   const { client } = setup({ 'data-1': { 'SE/a/x.txt': 'x', 'SE/b/y.txt': 'y' } });
   await assert.rejects(client.move('SE', 'SE', 'x'), /in sich selbst/);
@@ -151,6 +166,15 @@ test('Löschen trifft nur das Gemeinte', async () => {
   await client.remove('SE/g.zip');
   assert.deepEqual(await paths(client), ['SE/ab.txt']);
   await assert.rejects(client.remove('SE/a'), /gibt es nicht mehr/);
+});
+
+test('Mehreres auf einmal löschen: ein Commit pro Repo', async () => {
+  const { gh, client } = setup({ 'data-1': { 'SE/a.txt': 'a', 'SE/b.txt': 'b', 'SE/c.txt': 'c' }, 'data-2': { 'SE/Ordner/d.txt': 'd' } });
+  await client.load();
+  const before = gh.log.filter(l => l.startsWith('PATCH')).length;
+  await client.remove(['SE/a.txt', 'SE/b.txt', 'SE/Ordner']);
+  assert.deepEqual(await paths(client), ['SE/c.txt']);
+  assert.equal(gh.log.filter(l => l.startsWith('PATCH')).length - before, 2);
 });
 
 test('Abgeschnittene Dateiliste ist ein Fehler', async () => {
