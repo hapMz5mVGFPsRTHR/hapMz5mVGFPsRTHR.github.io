@@ -3,7 +3,7 @@
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
 import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
 import { parseMarkdown } from './markdown.js';
-import { docParagraphs } from './doc.js';
+import { parseDocx } from './docx.js';
 import { createKeyFile, unlock } from './lock.js';
 
 const ICONS = {
@@ -43,17 +43,7 @@ const FILE_ICONS = {
   code: ['java', 'js', 'ts', 'py', 'c', 'cpp', 'h', 'cs', 'json', 'xml', 'html', 'css'],
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'jar'],
 };
-// Eigene Ziehdaten, damit Verschieben und Tab-Ziehen nicht mit Datei-Uploads verwechselt werden.
-const DRAG = 'application/x-ablage-pfade';
-const DRAG_TAB = 'application/x-ablage-tab';
-const MAX_GROUPS = 4;
-const VIEWER = new URL('../viewer.html', import.meta.url).href;
-
-// Lädt ein klassisches Skript aus vendor/ erst, wenn es gebraucht wird.
-const scripts = new Map();
-const loadScript = name => scripts.get(name) ?? scripts.set(name, new Promise((resolve, reject) => document.head.append(el('script', {
-  src: new URL('../vendor/' + name, import.meta.url).href, onload: resolve, onerror: () => reject(new Error('Die Vorschau konnte nicht geladen werden. Bitte die Seite neu laden.')),
-})))).get(name);
+const MAX_GROUPS = 6;
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -130,9 +120,11 @@ export function startApp(client, root) {
   let busy = false;
   let sayTimer;
   let nextId = 1;
-  // Ansichten nebeneinander, jede mit eigenen Tabs. Ein Tab ist wie ein Browser-Tab: ein Ordner oder eine Datei.
-  const groups = [{ tabs: [{ id: 0, path: '' }], active: 0, size: 1 }];
-  let focus = 0;
+  // Ansichten liegen in einem Baum wie in VS Code: Eine Teilung ist eine Reihe (nebeneinander) oder eine Spalte
+  // (untereinander), ihre Kinder sind Ansichten oder weitere Teilungen. Eine Ansicht hat Tabs, ein Tab zeigt einen Ordner oder eine Datei.
+  const newGroup = () => ({ tabs: [], active: null, size: 1 });
+  let layout = { ...newGroup(), tabs: [{ id: 0, path: '' }], active: 0 };
+  let focus = layout; // gewählte Ansicht
   const views = new Map(); // Vorschau je Tab
   const expanded = new Set();
   const asText = new Set(); // Dateien, die jemand als Text sehen wollte
@@ -155,10 +147,12 @@ export function startApp(client, root) {
   const page = el('main', {}, el('div', { className: 'head' }, crumbs, title), sideSizer, side, body);
   const status = el('p', { className: 'status', role: 'status' });
   const progress = el('progress', { hidden: true, max: 1, 'aria-label': 'Fortschritt' });
+  const ghost = el('div', { className: 'ghost', hidden: true, 'aria-hidden': 'true' });
+  const zoneBox = el('div', { className: 'zone', hidden: true });
   root.classList.add('app');
   root.replaceChildren(
     el('header', {}, menuButton, el('button', { type: 'button', className: 'brand', textContent: 'Dateiablage', onclick: () => open('') }), searchBox, adminButton, folderButton, uploadButton, picker),
-    tree, sizer, page, el('div', { className: 'toast' }, status, progress),
+    tree, sizer, page, el('div', { className: 'toast' }, status, progress), ghost, zoneBox,
   );
 
   // Breiten der Leisten: ziehen oder Pfeiltasten. Gemerkt werden nur Breiten, nie der Schlüssel.
@@ -198,72 +192,105 @@ export function startApp(client, root) {
     if (text && !isError && !busy) sayTimer = setTimeout(() => say(''), 5000);
   };
 
-  // --- Tabs ---
+  // --- Tabs und Ansichten ---
 
+  const groups = (node = layout) => (node.tabs ? [node] : node.children.flatMap(c => groups(c)));
+  const parentNode = (child, node = layout) => (node.tabs ? null : node.children.includes(child) ? node : node.children.reduce((hit, c) => hit ?? parentNode(child, c), null));
   const activeTab = group => group.tabs.find(t => t.id === group.active);
-  const current = () => activeTab(groups[focus]);
+  const current = () => activeTab(focus);
   const fileAt = p => items?.find(i => i.path === p);
   const exists = p => !p || items.some(i => i.path === p || i.path.startsWith(p + '/'));
 
-  function addTab(index, target) {
-    const group = groups[index];
+  function addTab(group, target) {
     const tab = { id: nextId++, path: target };
     group.tabs.splice(group.tabs.indexOf(activeTab(group)) + 1, 0, tab);
     group.active = tab.id;
-    focus = index;
+    focus = group;
     return tab;
   }
 
-  // Nimmt einen Tab heraus. Eine leere Ansicht verschwindet, die letzte behält einen Tab.
-  function takeTab(index, id) {
-    const group = groups[index];
+  // Neue Ansicht links/rechts neben oder über/unter einer anderen.
+  function splitAt(target, zone) {
+    if (groups().length >= MAX_GROUPS) {
+      say(`Mehr als ${MAX_GROUPS} Ansichten gehen nicht.`, true);
+      return null;
+    }
+    const group = newGroup();
+    const dir = zone === 'left' || zone === 'right' ? 'row' : 'column';
+    const before = zone === 'left' || zone === 'top';
+    const parent = parentNode(target);
+    if (parent?.split === dir) {
+      group.size = target.size /= 2;
+      parent.children.splice(parent.children.indexOf(target) + (before ? 0 : 1), 0, group);
+    } else {
+      const node = { split: dir, size: target.size, children: before ? [group, target] : [target, group] };
+      target.size = 1;
+      if (parent) parent.children[parent.children.indexOf(target)] = node;
+      else layout = node;
+    }
+    return group;
+  }
+
+  // Eine leere Ansicht verschwindet; bleibt in einer Teilung nur eine übrig, tritt sie an deren Stelle.
+  function removeGroup(group) {
+    const parent = parentNode(group);
+    parent.children.splice(parent.children.indexOf(group), 1);
+    if (parent.children.length === 1) {
+      const [only] = parent.children;
+      only.size = parent.size;
+      const grand = parentNode(parent);
+      if (grand) grand.children[grand.children.indexOf(parent)] = only;
+      else layout = only;
+    }
+    if (focus === group) focus = groups()[0];
+  }
+
+  // Nimmt einen Tab heraus. Die letzte Ansicht behält immer einen Tab.
+  function takeTab(group, id) {
     const at = group.tabs.findIndex(t => t.id === id);
     const [tab] = group.tabs.splice(at, 1);
     if (!group.tabs.length) {
-      if (groups.length > 1) {
-        groups.splice(index, 1);
-        if (focus >= index && focus > 0) focus--;
-      } else addTab(index, '');
+      if (groups().length > 1) removeGroup(group);
+      else addTab(group, '');
     } else if (group.active === id) group.active = group.tabs[Math.max(0, at - 1)].id;
     return tab;
   }
 
-  function showTab(index, id) {
-    groups[index].active = id;
-    focus = index;
+  function showTab(group, id) {
+    group.active = id;
+    focus = group;
     selected.clear();
     type = null;
     searchBox.value = '';
     render();
   }
 
-  function closeTab(index, id) {
+  function closeTab(group, id) {
     dropView(id);
-    takeTab(index, id);
+    takeTab(group, id);
     selected.clear();
     render();
   }
 
-  // Verschiebt einen Tab in eine andere Ansicht, oder mit to = groups.length in eine neue rechts daneben.
-  function moveTab(from, id, to) {
-    if (to === groups.length) {
-      if (groups.length >= MAX_GROUPS) return say(`Mehr als ${MAX_GROUPS} Ansichten nebeneinander gehen nicht.`, true);
-      groups.push({ tabs: [], active: null, size: 1 });
-    }
-    if (from === to) return showTab(to, id);
-    const target = groups[to];
+  // Legt einen Tab in eine Ansicht (zone center) oder an ihren Rand, dann entsteht dort eine neue.
+  function moveTab(from, id, to, zone) {
+    if (zone === 'center' && from === to) return showTab(to, id);
+    if (zone !== 'center' && from === to && from.tabs.length === 1) return;
+    const target = zone === 'center' ? to : splitAt(to, zone);
+    if (!target) return;
     const tab = takeTab(from, id);
     target.tabs.push(tab);
     target.active = tab.id;
-    focus = groups.indexOf(target);
+    focus = target;
     selected.clear();
     render();
   }
 
-  function split() {
-    if (groups.length >= MAX_GROUPS) return say(`Mehr als ${MAX_GROUPS} Ansichten nebeneinander gehen nicht.`, true);
-    groups.splice(focus + 1, 0, { tabs: [], active: null, size: 1 });
-    addTab(focus + 1, path);
+  // Gezogene Dateien und Ordner in einer Ansicht öffnen, oder am Rand in einer neuen.
+  function openIn(group, zone, paths) {
+    const target = zone === 'center' ? group : splitAt(group, zone);
+    if (!target) return;
+    for (const p of paths) addTab(target, p);
     selected.clear();
     render();
   }
@@ -286,14 +313,11 @@ export function startApp(client, root) {
     render();
   }
 
-  const canDrop = event => !busy && (event.dataTransfer.types.includes(DRAG) || event.dataTransfer.types.includes('Files'));
-
   // Klick öffnet, Strg-Klick wählt aus, Umschalt-Klick wählt einen Bereich, Mittelklick öffnet in neuem Tab.
-  // Ziehen verschiebt; Ordner nehmen Gezogenes und Dateien vom Rechner an.
+  // Ziehen mit der Maus verschiebt auf einen Ordner oder öffnet am Rand einer Ansicht daneben.
   function entry(target, isFolder) {
     const props = {
       'data-path': target,
-      draggable: true,
       onclick: event => {
         if (event.ctrlKey || event.metaKey) return toggleSelect(target);
         if (event.shiftKey) return selectRange(target, event.currentTarget);
@@ -305,18 +329,18 @@ export function startApp(client, root) {
         event.preventDefault();
         open(target, false, true);
       },
-      ondragstart: event => {
-        event.dataTransfer.setData(DRAG, JSON.stringify(selected.has(target) ? [...selected] : [target]));
-        event.dataTransfer.effectAllowed = 'copyMove';
-      },
+      onpointerdown: event => dragFrom(event, { paths: selected.has(target) ? [...selected] : [target] }),
     };
     return isFolder ? { ...props, ...dropTarget(target) } : props;
   }
 
+  // Ordner sind Ziele für Gezogenes, auch für Dateien vom Rechner (die kommen über das Drag-and-drop des Browsers).
   function dropTarget(folder) {
+    const files = event => !busy && event.dataTransfer.types.includes('Files');
     return {
+      'data-drop': folder,
       ondragover: event => {
-        if (!canDrop(event)) return;
+        if (!files(event)) return;
         event.preventDefault();
         event.stopPropagation();
         event.currentTarget.classList.add('target');
@@ -324,21 +348,107 @@ export function startApp(client, root) {
       ondragleave: event => event.currentTarget.classList.remove('target'),
       ondrop: event => {
         event.currentTarget.classList.remove('target');
-        if (!canDrop(event)) return;
+        if (!files(event)) return;
         event.preventDefault();
         event.stopPropagation();
         root.classList.remove('drop');
-        const moving = event.dataTransfer.getData(DRAG);
-        if (moving) moveItems(JSON.parse(moving), folder);
-        else dropFiles(event, folder);
+        dropFiles(event, folder);
       },
     };
+  }
+
+  // --- Ziehen wie im Explorer ---
+  // Eigene Umsetzung mit Pointer-Ereignissen statt HTML-Drag-and-drop: Das ist bei Knöpfen unzuverlässig.
+  let aim = null; // worauf gerade gezielt wird
+  let marked = null;
+
+  function dragFrom(event, what) {
+    if (event.button !== 0 || event.pointerType === 'touch' || busy || event.ctrlKey || event.shiftKey || event.metaKey) return;
+    const source = event.currentTarget;
+    const [x0, y0] = [event.clientX, event.clientY];
+    let started = false;
+    const move = e => {
+      if (!started) {
+        if (Math.hypot(e.clientX - x0, e.clientY - y0) < 6) return;
+        started = true;
+        // Pointer-Capture: Auch über einem PDF kommen die Mausbewegungen weiter hier an.
+        source.setPointerCapture(e.pointerId);
+        ghost.textContent = what.tab ? what.name : what.paths.length === 1 ? label(what.paths[0]) : `${what.paths.length} Einträge`;
+        ghost.hidden = false;
+        root.classList.add('dragging');
+      }
+      ghost.style.translate = `${e.clientX + 14}px ${e.clientY + 12}px`;
+      aimAt(e.clientX, e.clientY, what);
+    };
+    const stop = e => {
+      if (e.type === 'keydown' && e.key !== 'Escape') return;
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', stop);
+      removeEventListener('pointercancel', stop);
+      removeEventListener('keydown', stop, true);
+      if (!started) return;
+      const target = aim;
+      aimAt(null);
+      ghost.hidden = true;
+      root.classList.remove('dragging');
+      // Der Klick, der nach dem Loslassen kommt, soll nichts öffnen.
+      const swallow = click => {
+        click.stopPropagation();
+        click.preventDefault();
+      };
+      addEventListener('click', swallow, true);
+      setTimeout(() => removeEventListener('click', swallow, true));
+      if (e.type === 'keydown') e.stopPropagation();
+      else if (e.type === 'pointerup' && target) dropOn(target, what);
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', stop);
+    addEventListener('pointercancel', stop);
+    addEventListener('keydown', stop, true);
+  }
+
+  // Ziele: ein Ordner (verschieben), die Tab-Leiste einer Ansicht (dort öffnen) oder der Rand einer Ansicht (daneben öffnen).
+  // Tabs lassen sich zusätzlich mitten in eine Ansicht legen.
+  function aimAt(x, y, what) {
+    marked?.classList.remove('target');
+    marked = aim = null;
+    zoneBox.hidden = true;
+    if (x === null) return;
+    const under = document.elementFromPoint(x, y);
+    const folder = what.paths && under?.closest('[data-drop]');
+    if (folder) {
+      const to = folder.getAttribute('data-drop');
+      if (what.paths.some(p => to === p || to.startsWith(p + '/') || isAdmin(to) !== isAdmin(p))) return;
+      aim = { folder: to };
+      marked = folder;
+      folder.classList.add('target');
+      return;
+    }
+    const pane = under?.closest('.pane');
+    const group = pane && groups().find(g => g.el === pane);
+    if (!group) return;
+    const box = pane.getBoundingClientRect();
+    const fx = (x - box.left) / box.width;
+    const fy = (y - box.top) / box.height;
+    const zone = under.closest('.tabs') ? 'center' : fx < 0.2 ? 'left' : fx > 0.8 ? 'right' : fy < 0.2 ? 'top' : fy > 0.8 ? 'bottom' : 'center';
+    if (zone === 'center' && what.paths && !under.closest('.tabs')) return;
+    if (what.tab && zone !== 'center' && group === what.group && group.tabs.length === 1) return;
+    aim = { group, zone };
+    const [l, t, w, h] = { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], top: [0, 0, 1, 0.5], bottom: [0, 0.5, 1, 0.5], center: [0, 0, 1, 1] }[zone];
+    Object.assign(zoneBox.style, { left: box.left + l * box.width + 'px', top: box.top + t * box.height + 'px', width: w * box.width + 'px', height: h * box.height + 'px' });
+    zoneBox.hidden = false;
+  }
+
+  function dropOn(target, what) {
+    if (target.folder !== undefined) return moveItems(what.paths, target.folder);
+    if (what.tab) return moveTab(what.group, what.tab.id, target.group, target.zone);
+    openIn(target.group, target.zone, what.paths);
   }
 
   // --- Anzeige ---
 
   function render() {
-    for (const group of groups) for (const tab of group.tabs) while (items && !exists(tab.path)) tab.path = parentOf(tab.path);
+    for (const group of groups()) for (const tab of group.tabs) while (items && !exists(tab.path)) tab.path = parentOf(tab.path);
     path = current().path;
     const query = searchBox.value.trim();
     const item = fileAt(path);
@@ -354,7 +464,7 @@ export function startApp(client, root) {
     if (!items) return;
     for (const p of selected) if (!exists(p)) selected.delete(p);
     for (const [id, view] of views) {
-      const tab = groups.flatMap(g => g.tabs).find(t => t.id === id);
+      const tab = groups().flatMap(g => g.tabs).find(t => t.id === id);
       const file = tab && fileAt(tab.path);
       if (!file || view.key !== viewKey(file)) dropView(id);
     }
@@ -378,15 +488,14 @@ export function startApp(client, root) {
     const focused = item && !query ? showFile(item, current())
       : query || type !== null ? showFiles(type === null ? scope : types.get(type))
         : showFolder(folder);
-    groups.forEach((group, index) => {
+    for (const group of groups()) {
       const tab = activeTab(group);
       const file = fileAt(tab.path);
-      renderGroup(group, index, index === focus ? focused : file ? showFile(file, tab) : showFolder(tab.path));
-    });
-    const wanted = groups.flatMap((g, i) => (i ? [g.sizer, g.el] : [g.el]));
-    // Nur bei Änderung neu einhängen, sonst lädt ein PDF jedes Mal neu.
-    if (body.children.length !== wanted.length || wanted.some((n, i) => body.children[i] !== n)) body.replaceChildren(...wanted);
-    root.classList.toggle('split', groups.length > 1);
+      renderGroup(group, group === focus ? focused : file ? showFile(file, tab) : showFolder(tab.path));
+    }
+    const top = renderLayout(layout);
+    if (body.firstChild !== top || body.children.length !== 1) body.replaceChildren(top);
+    root.classList.toggle('multi', !layout.tabs);
 
     const below = !query && search(items, '').some(i => (!folder || i.path.startsWith(folder + '/')) && parentOf(i.path) !== folder);
     renderSide(query ? null : item, query ? '' : path, types, below);
@@ -396,90 +505,75 @@ export function startApp(client, root) {
     group.bar = el('div', { className: 'tabs' });
     group.content = el('div', { className: 'content' });
     group.el = el('section', { className: 'pane' }, group.bar, group.content);
-    // Ein Tab lässt sich auf eine andere Ansicht ziehen; Dateien und Ordner auf die Tab-Leiste öffnen dort einen Tab.
-    const accepts = event => event.dataTransfer.types.includes(DRAG_TAB) || (event.dataTransfer.types.includes(DRAG) && group.bar.contains(event.target));
-    group.el.ondragover = event => {
-      if (!accepts(event)) return;
-      event.preventDefault();
-      group.el.classList.add('target');
-    };
-    group.el.ondragleave = event => !group.el.contains(event.relatedTarget) && group.el.classList.remove('target');
-    group.el.ondrop = event => {
-      group.el.classList.remove('target');
-      if (!accepts(event)) return;
-      event.preventDefault();
-      const to = groups.indexOf(group);
-      const tab = event.dataTransfer.getData(DRAG_TAB);
-      if (tab) {
-        const [from, id] = JSON.parse(tab);
-        return moveTab(from, id, to);
-      }
-      for (const p of JSON.parse(event.dataTransfer.getData(DRAG))) addTab(to, p);
-      selected.clear();
-      render();
-    };
     // Ein Klick in eine andere Ansicht wählt sie zuerst aus. Capture: Das Ereignis erreicht sein Ziel trotzdem.
-    group.el.addEventListener('click', () => {
-      const at = groups.indexOf(group);
-      if (at !== focus) showTab(at, group.active);
-    }, true);
-    group.sizer = dragHandle(el('div', { className: 'pane-sizer', role: 'separator', 'aria-orientation': 'vertical', title: 'Ziehen, um die Breite zu ändern' }), event => {
-      const at = groups.indexOf(group);
-      const left = groups[at - 1];
-      const box = left.el.getBoundingClientRect();
-      const total = box.width + group.el.getBoundingClientRect().width;
-      const share = clamp(event.clientX - box.left, 160, total - 160) / total;
-      const sum = left.size + group.size;
-      left.size = sum * share;
-      group.size = sum - left.size;
-      left.el.style.flexGrow = left.size;
-      group.el.style.flexGrow = group.size;
+    group.el.addEventListener('click', () => focus !== group && showTab(group, group.active), true);
+  }
+
+  // Baut die Teilungen als verschachtelte Reihen und Spalten. Nur Geändertes wird neu eingehängt, sonst lädt ein PDF jedes Mal neu.
+  function renderLayout(node) {
+    if (node.tabs) return node.el;
+    node.el ??= el('div');
+    node.el.className = 'split ' + node.split;
+    const wanted = node.children.flatMap((child, i) => {
+      const box = renderLayout(child);
+      box.style.flexGrow = child.size;
+      child.sizer ??= makeSizer(child);
+      return i ? [child.sizer, box] : [box];
+    });
+    if (node.el.children.length !== wanted.length || wanted.some((n, i) => node.el.children[i] !== n)) node.el.replaceChildren(...wanted);
+    return node.el;
+  }
+
+  // Griff zwischen zwei Ansichten: verteilt den Platz der beiden neu.
+  function makeSizer(child) {
+    return dragHandle(el('div', { className: 'pane-sizer', role: 'separator', title: 'Ziehen, um die Größe zu ändern' }), event => {
+      const parent = parentNode(child);
+      const prev = parent.children[parent.children.indexOf(child) - 1];
+      const row = parent.split === 'row';
+      const a = prev.el.getBoundingClientRect();
+      const b = child.el.getBoundingClientRect();
+      const total = row ? a.width + b.width : a.height + b.height;
+      const share = clamp(row ? event.clientX - a.left : event.clientY - a.top, 120, total - 120) / total;
+      const sum = prev.size + child.size;
+      prev.size = sum * share;
+      child.size = sum - prev.size;
+      prev.el.style.flexGrow = prev.size;
+      child.el.style.flexGrow = child.size;
     });
   }
 
-  function renderGroup(group, index, content) {
+  function renderGroup(group, content) {
     if (!group.el) makeGroup(group);
-    group.el.classList.toggle('focused', index === focus);
-    group.el.style.flexGrow = group.size;
+    group.el.classList.toggle('focused', group === focus);
     const tabs = group.tabs.map(tab => {
       const name = tab.path ? label(tab.path) : 'Alle Bereiche';
       const file = fileAt(tab.path);
-      return el('div', { className: 'tab', draggable: true, ondragstart: event => event.dataTransfer.setData(DRAG_TAB, JSON.stringify([groups.indexOf(group), tab.id])) },
+      return el('div', { className: 'tab' },
         el('button', {
           type: 'button', className: 'tab-name', title: pretty(tab.path) || name, 'data-key': 'tab ' + tab.id, 'aria-current': String(tab.id === group.active),
-          onclick: () => showTab(groups.indexOf(group), tab.id),
+          onclick: () => showTab(group, tab.id),
+          onpointerdown: event => dragFrom(event, { tab, group, name }),
           onmousedown: event => event.button === 1 && event.preventDefault(),
-          onauxclick: event => event.button === 1 && closeTab(groups.indexOf(group), tab.id),
+          onauxclick: event => event.button === 1 && closeTab(group, tab.id),
         }, icon(file ? iconFor(extension(file.name)) : tab.path === ADMIN ? 'lock' : 'folder'), el('span', { textContent: name })),
-        iconButton('close', `Tab „${name}“ schließen`, { className: 'tab-close', 'data-key': 'close ' + tab.id, onclick: () => closeTab(groups.indexOf(group), tab.id) }));
+        iconButton('close', `Tab „${name}“ schließen`, { className: 'tab-close', 'data-key': 'close ' + tab.id, onclick: () => closeTab(group, tab.id) }));
     });
     swap(group.bar, ...tabs,
       iconButton('plus', 'Neuer Tab', {
         className: 'tab-add', 'data-key': 'add',
         onclick: () => {
-          addTab(groups.indexOf(group), activeTab(group).path);
+          addTab(group, activeTab(group).path);
           render();
         },
       }),
-      iconButton('split', 'Rechts daneben öffnen (Tabs lassen sich auch hierher ziehen)', {
+      iconButton('split', 'Rechts daneben öffnen. Tabs lassen sich auch an den Rand einer Ansicht ziehen, dann wird dort geteilt.', {
         className: 'tab-split', 'data-key': 'split',
         onclick: () => {
-          focus = groups.indexOf(group);
-          split();
-        },
-        ondragover: event => {
-          if (!event.dataTransfer.types.includes(DRAG_TAB)) return;
-          event.preventDefault();
-          event.stopPropagation();
-        },
-        ondrop: event => {
-          const tab = event.dataTransfer.getData(DRAG_TAB);
-          if (!tab) return;
-          event.preventDefault();
-          event.stopPropagation();
-          group.el.classList.remove('target');
-          const [from, id] = JSON.parse(tab);
-          moveTab(from, id, groups.length);
+          const next = splitAt(group, 'right');
+          if (!next) return;
+          addTab(next, activeTab(group).path);
+          selected.clear();
+          render();
         },
       }));
     // Eine fertige Vorschau nur einsetzen, wenn sie neu ist, sonst lädt ein PDF jedes Mal neu.
@@ -561,6 +655,7 @@ export function startApp(client, root) {
   function dropView(id) {
     const view = views.get(id);
     if (view?.url) URL.revokeObjectURL(view.url);
+    view?.urls?.forEach(url => URL.revokeObjectURL(url));
     views.delete(id);
   }
 
@@ -579,7 +674,10 @@ export function startApp(client, root) {
         mine.node.classList.add('preview');
         // Inzwischen kann der Tab schon etwas anderes zeigen.
         if (views.get(tab.id) === mine) render();
-        else if (mine.url) URL.revokeObjectURL(mine.url);
+        else {
+          if (mine.url) URL.revokeObjectURL(mine.url);
+          mine.urls?.forEach(url => URL.revokeObjectURL(url));
+        }
       });
     }
     return [views.get(tab.id).node];
@@ -606,16 +704,9 @@ export function startApp(client, root) {
       const text = await blob.text();
       mine.node = ext === 'md' ? el('article', {}, ...parseMarkdown(text).map(fromMarkdown)) : el('pre', { tabIndex: 0, textContent: text });
     } else if (kind === 'docx') {
-      // Abgeschotteter Rahmen (nur Skripte, fremder Ursprung): Er bekommt die Datei, sonst nichts von der Seite.
-      const frame = el('iframe', { src: VIEWER, sandbox: 'allow-scripts', title: item.name });
-      const data = await blob.arrayBuffer();
-      frame.onload = () => frame.contentWindow.postMessage(data, '*');
-      mine.node = el('div', { className: 'frame doc' }, frame);
-    } else if (kind === 'doc') {
-      await loadScript('cfb.js');
-      const paragraphs = docParagraphs(new Uint8Array(await blob.arrayBuffer()), globalThis.CFB);
-      mine.node = el('article', {}, el('p', { className: 'hint', textContent: 'Alte Word-Datei: nur der Text, ohne Formatierung und Bilder.' }),
-        ...paragraphs.map(text => el('p', { textContent: text })));
+      const { nodes, urls } = await parseDocx(new Uint8Array(await blob.arrayBuffer()));
+      mine.urls = urls;
+      mine.node = el('div', { className: 'paper' }, ...nodes.map(fromMarkdown));
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
       // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.
@@ -647,10 +738,10 @@ export function startApp(client, root) {
       action('rename', 'Umbenennen', () => rename(target)),
       action('move', 'Verschieben', () => move([target])),
       action('remove', 'Löschen', () => remove([target]))));
-    if (!item && groups[focus].content.querySelector('.pick')) sections.push(section('Auswahl', 'actions',
+    if (!item && focus.content.querySelector('.pick')) sections.push(section('Auswahl', 'actions',
       el('p', { textContent: 'Auch mit Strg-Klick und Umschalt-Klick.' }),
       action('check', 'Alle auswählen', () => {
-        groups[focus].content.querySelectorAll('[data-path]').forEach(n => selected.add(n.getAttribute('data-path')));
+        focus.content.querySelectorAll('[data-path]').forEach(n => selected.add(n.getAttribute('data-path')));
         render();
       })));
 
@@ -693,13 +784,13 @@ export function startApp(client, root) {
     showMenu(false);
     if (!busy) say('');
     render();
-    groups[focus].content.scrollTop = 0;
+    focus.content.scrollTop = 0;
     if (!stayInTree) title.focus({ preventScroll: true });
   }
 
   // Nach Umbenennen oder Verschieben zeigen alle Tabs dorthin, wo das Geöffnete jetzt ist.
   function follow(from, to) {
-    for (const tab of groups.flatMap(g => g.tabs))
+    for (const tab of groups().flatMap(g => g.tabs))
       if (tab.path === from || tab.path.startsWith(from + '/')) tab.path = to + tab.path.slice(from.length);
     for (let p = parentOf(to); p; p = parentOf(p)) expanded.add(p);
     history.replaceState({ path: current().path }, '');
@@ -795,7 +886,8 @@ export function startApp(client, root) {
       const dialog = el('dialog', { 'aria-label': title }, form);
       form.onsubmit = event => {
         event.preventDefault();
-        if (dialog.open) finish(field ? field.value : true);
+        // Die Ordnerliste hat erst nach einem Klick einen Wert.
+        if (dialog.open && (!field || field.value !== undefined)) finish(field ? field.value : true);
       };
       dialog.onclose = () => finish(null);
       document.body.append(dialog);
@@ -893,14 +985,38 @@ export function startApp(client, root) {
     }, { done: 'Verschoben.' });
   }
 
+  // Zielordner als eingerückte Liste statt Auswahlfeld: lange Namen brechen um, die Ebenen sind zu sehen.
   async function move(paths) {
     const blocked = f => paths.some(p => f === p || f.startsWith(p + '/') || isAdmin(f) !== isAdmin(p));
-    const targets = allFolders(items).filter(f => !blocked(f) && !paths.every(p => parentOf(p) === f));
-    const options = targets.map(f => el('option', { value: f, textContent: pretty(f).replaceAll('/', ' › ') }));
-    if (paths.every(p => !fileAt(p) && parentOf(p) && !isAdmin(p))) options.unshift(el('option', { value: '', textContent: 'Alle Bereiche (oberste Ebene)' }));
-    if (!options.length) return say('Es gibt keinen anderen Ordner als Ziel.', true);
+    const here = f => paths.every(p => parentOf(p) === f);
+    const withRoot = paths.every(p => !fileAt(p) && parentOf(p) && !isAdmin(p));
+    const byLevel = (a, b) => {
+      const [x, y] = [a.split('/'), b.split('/')];
+      for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i].localeCompare(y[i], 'de', { numeric: true });
+      return x.length - y.length;
+    };
+    const box = el('div', { className: 'picker', role: 'listbox', 'aria-label': 'Zielordner' });
+    const choose = (node, value) => {
+      for (const n of box.children) n.setAttribute('aria-selected', String(n === node));
+      box.value = value;
+    };
+    const option = (value, name, depth) => {
+      const node = el('button', {
+        type: 'button', role: 'option', 'aria-selected': 'false', disabled: here(value), title: pretty(value) || name,
+        onclick: () => choose(node, value),
+        ondblclick: () => {
+          choose(node, value);
+          box.closest('form').requestSubmit();
+        },
+      }, icon(value === ADMIN ? 'lock' : 'folder'), el('span', { textContent: name }), ...(here(value) ? [el('small', { textContent: 'liegt hier' })] : []));
+      node.style.setProperty('--depth', depth);
+      return node;
+    };
+    if (withRoot) box.append(option('', 'Alle Bereiche', 0));
+    for (const f of allFolders(items).filter(f => !blocked(f)).sort(byLevel)) box.append(option(f, label(f), f.split('/').length - (withRoot ? 0 : 1)));
+    if (![...box.children].some(n => !n.disabled)) return say('Es gibt keinen anderen Ordner als Ziel.', true);
     const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
-    const target = await ask({ title: `${what} verschieben nach`, field: el('select', { 'aria-label': 'Zielordner' }, ...options), confirm: 'Verschieben' });
+    const target = await ask({ title: `${what} verschieben nach`, text: 'Ordner anklicken, dann „Verschieben“. Doppelklick geht auch.', field: box, confirm: 'Verschieben' });
     if (target !== null) moveItems(paths, target);
   }
 
