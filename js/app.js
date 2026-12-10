@@ -4,6 +4,7 @@
 import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
 import { parseMarkdown } from './markdown.js';
 import { parseDocx } from './docx.js';
+import { parsePptx, parseXlsx } from './office.js';
 import { createKeyFile, unlock } from './lock.js';
 
 const ICONS = {
@@ -14,6 +15,8 @@ const ICONS = {
   image: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 4M15 9h.01',
   code: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 5l-4 14',
   archive: 'M5 9h14v11H5zM3 4h18v5H3zM10 13h4',
+  sheet: 'M4 4h16v16H4zM4 9h16M4 14h16M10 4v16',
+  slides: 'M3 4h18v12H3zM12 16v4M8 20h8',
   media: 'M7 4l13 8-13 8z',
   chevron: 'M9 6l6 6-6 6',
   expand: 'M7 7l5 5 5-5M7 13l5 5 5-5',
@@ -40,12 +43,20 @@ const MIME = {
 const FILE_ICONS = {
   pdf: ['pdf'],
   word: ['docx', 'doc', 'odt', 'rtf'],
+  sheet: ['xlsx', 'xls', 'ods', 'csv'],
+  slides: ['pptx', 'ppt', 'odp'],
   image: IMAGES,
   media: [...VIDEOS, ...AUDIOS],
   code: ['java', 'js', 'ts', 'py', 'c', 'cpp', 'h', 'cs', 'json', 'xml', 'html', 'css'],
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'jar'],
 };
 const MAX_GROUPS = 6;
+// Eigene Vorschauen für Office-Dateien: Leser, Aussehen, was fehlt, womit man das Original öffnet.
+const OFFICE = {
+  docx: [parseDocx, 'paper', 'Schriftarten, Seitenumbrüche, Kopf- und Fußzeilen', 'Word, LibreOffice oder Google Docs'],
+  xlsx: [parseXlsx, 'sheet-view', 'Formeln, Zahlenformate (Datum erscheint als Zahl), Farben und Diagramme', 'Excel, LibreOffice oder Google Tabellen'],
+  pptx: [parsePptx, 'slides-view', 'Anordnung, Farben, Formen und Animationen', 'PowerPoint, LibreOffice oder Google Präsentationen'],
+};
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -413,8 +424,8 @@ export function startApp(client, root) {
     addEventListener('keydown', stop, true);
   }
 
-  // Ziele: ein Ordner (verschieben), die Tab-Leiste einer Ansicht (dort öffnen) oder der Rand einer Ansicht (daneben öffnen).
-  // Tabs lassen sich zusätzlich mitten in eine Ansicht legen.
+  // Ziele: ein Ordner (verschieben), sonst überall in der Mitte eine Ansicht: am Rand daneben öffnen, in der Mitte oder auf der Tab-Leiste dort.
+  // Zwischen den Ansichten zählt die nächste, damit es keine Stellen gibt, an denen nichts passiert.
   function aimAt(x, y, what) {
     marked?.classList.remove('target');
     marked = aim = null;
@@ -430,15 +441,20 @@ export function startApp(client, root) {
       folder.classList.add('target');
       return;
     }
-    const pane = under?.closest('.pane');
-    const group = pane && groups().find(g => g.el === pane);
+    const area = body.getBoundingClientRect();
+    const inBody = x >= area.left && x <= area.right && y >= area.top && y <= area.bottom;
+    const distance = g => {
+      const r = g.el.getBoundingClientRect();
+      return Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
+    };
+    const group = groups().find(g => g.el === under?.closest('.pane')) ?? (inBody ? groups().sort((a, b) => distance(a) - distance(b))[0] : null);
     if (!group) return;
-    const box = pane.getBoundingClientRect();
+    const box = group.el.getBoundingClientRect();
     const fx = (x - box.left) / box.width;
     const fy = (y - box.top) / box.height;
-    const zone = under.closest('.tabs') ? 'center' : fx < 0.2 ? 'left' : fx > 0.8 ? 'right' : fy < 0.2 ? 'top' : fy > 0.8 ? 'bottom' : 'center';
-    if (zone === 'center' && what.paths && !under.closest('.tabs')) return;
-    if (what.tab && zone !== 'center' && group === what.group && group.tabs.length === 1) return;
+    let zone = under?.closest('.tabs') ? 'center' : fx < 0.25 ? 'left' : fx > 0.75 ? 'right' : fy < 0.25 ? 'top' : fy > 0.75 ? 'bottom' : 'center';
+    // Den einzigen Tab einer Ansicht neben sich selbst zu legen geht nicht; er bleibt, wo er ist.
+    if (what.tab && group === what.group && group.tabs.length === 1) zone = 'center';
     aim = { group, zone };
     const [l, t, w, h] = { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], top: [0, 0, 1, 0.5], bottom: [0, 0.5, 1, 0.5], center: [0, 0, 1, 1] }[zone];
     Object.assign(zoneBox.style, { left: box.left + l * box.width + 'px', top: box.top + t * box.height + 'px', width: w * box.width + 'px', height: h * box.height + 'px' });
@@ -499,10 +515,7 @@ export function startApp(client, root) {
       const file = fileAt(tab.path);
       renderGroup(group, group === focus ? focused : file ? showFile(file, tab) : showFolder(tab.path));
     }
-    const top = renderLayout(layout);
-    top.style.flexGrow = 1;
-    if (body.firstChild !== top || body.children.length !== 1) body.replaceChildren(top);
-    root.classList.toggle('multi', !layout.tabs);
+    layoutPanes();
 
     const below = !query && search(items, '').some(i => (!folder || i.path.startsWith(folder + '/')) && parentOf(i.path) !== folder);
     renderSide(query ? null : item, query ? '' : path, types, below);
@@ -516,22 +529,45 @@ export function startApp(client, root) {
     group.el.addEventListener('click', () => focus !== group && showTab(group, group.active), true);
   }
 
-  // Baut die Teilungen als verschachtelte Reihen und Spalten. Nur Geändertes wird neu eingehängt, sonst lädt ein PDF jedes Mal neu.
-  function renderLayout(node) {
-    if (node.tabs) return node.el;
-    node.el ??= el('div');
-    node.el.className = 'split ' + node.split;
-    // Anteile summieren sich immer zur Zahl der Kinder: Unter 1 ließe der Browser Platz frei (nach Schließen von Ansichten).
+  // Alle Ansichten liegen direkt in .body und werden nur verschoben, nie umgehängt: Ein umgehängtes PDF lädt neu und springt nach oben.
+  // Jeder Knoten bekommt seinen Bereich als Anteil von .body (0 bis 1), die Ansichten werden darauf absolut gesetzt.
+  const GAP = 6; // halber Abstand zwischen zwei Ansichten in Pixeln
+  function place(node, box, out) {
+    node.box = box;
+    const pct = v => +(v * 100).toFixed(4) + '%';
+    if (node.tabs) {
+      const [l, t] = [box.l > 0 ? GAP : 0, box.t > 0 ? GAP : 0];
+      const [r, b] = [box.l + box.w < 0.9999 ? GAP : 0, box.t + box.h < 0.9999 ? GAP : 0];
+      Object.assign(node.el.style, { left: `calc(${pct(box.l)} + ${l}px)`, top: `calc(${pct(box.t)} + ${t}px)`, width: `calc(${pct(box.w)} - ${l + r}px)`, height: `calc(${pct(box.h)} - ${t + b}px)` });
+      out.push(node.el);
+      return;
+    }
+    const row = node.split === 'row';
+    // Anteile summieren sich immer zur Zahl der Kinder, auch nach dem Schließen von Ansichten.
     const sum = node.children.reduce((total, child) => total + child.size, 0);
-    for (const child of node.children) child.size *= node.children.length / sum;
-    const wanted = node.children.flatMap((child, i) => {
-      const box = renderLayout(child);
-      box.style.flexGrow = child.size;
-      child.sizer ??= makeSizer(child);
-      return i ? [child.sizer, box] : [box];
+    let at = 0;
+    node.children.forEach((child, i) => {
+      child.size *= node.children.length / sum;
+      const share = child.size / node.children.length;
+      if (i) {
+        child.sizer ??= makeSizer(child);
+        child.sizer.className = 'pane-sizer ' + node.split;
+        Object.assign(child.sizer.style, row
+          ? { left: `calc(${pct(box.l + at * box.w)} - 4px)`, top: pct(box.t), width: '9px', height: pct(box.h) }
+          : { left: pct(box.l), top: `calc(${pct(box.t + at * box.h)} - 4px)`, width: pct(box.w), height: '9px' });
+        out.push(child.sizer);
+      }
+      place(child, row ? { ...box, l: box.l + at * box.w, w: share * box.w } : { ...box, t: box.t + at * box.h, h: share * box.h }, out);
+      at += share;
     });
-    if (node.el.children.length !== wanted.length || wanted.some((n, i) => node.el.children[i] !== n)) node.el.replaceChildren(...wanted);
-    return node.el;
+  }
+
+  function layoutPanes() {
+    const wanted = [];
+    place(layout, { l: 0, t: 0, w: 1, h: 1 }, wanted);
+    for (const node of [...body.children]) if (!wanted.includes(node)) node.remove();
+    for (const node of wanted) if (node.parentNode !== body) body.append(node);
+    root.classList.toggle('multi', !layout.tabs);
   }
 
   // Griff zwischen zwei Ansichten: verteilt den Platz der beiden neu.
@@ -540,15 +576,15 @@ export function startApp(client, root) {
       const parent = parentNode(child);
       const prev = parent.children[parent.children.indexOf(child) - 1];
       const row = parent.split === 'row';
-      const a = prev.el.getBoundingClientRect();
-      const b = child.el.getBoundingClientRect();
-      const total = row ? a.width + b.width : a.height + b.height;
-      const share = clamp(row ? event.clientX - a.left : event.clientY - a.top, 120, total - 120) / total;
+      const area = body.getBoundingClientRect();
+      const [start, length, px] = row ? [prev.box.l, prev.box.w + child.box.w, area.width] : [prev.box.t, prev.box.h + child.box.h, area.height];
+      const pos = row ? (event.clientX - area.left) / area.width : (event.clientY - area.top) / area.height;
+      const min = Math.min(0.5, 120 / (length * px));
+      const share = clamp((pos - start) / length, min, 1 - min);
       const sum = prev.size + child.size;
       prev.size = sum * share;
       child.size = sum - prev.size;
-      prev.el.style.flexGrow = prev.size;
-      child.el.style.flexGrow = child.size;
+      layoutPanes();
     });
   }
 
@@ -724,14 +760,15 @@ export function startApp(client, root) {
     if (kind === 'text') {
       const text = await blob.text();
       mine.node = ext === 'md' ? el('article', {}, ...parseMarkdown(text).map(fromMarkdown)) : el('pre', { tabIndex: 0, textContent: text });
-    } else if (kind === 'docx') {
-      const { nodes, urls } = await parseDocx(new Uint8Array(await blob.arrayBuffer()));
+    } else if (OFFICE[kind]) {
+      const [parse, className, missing, apps] = OFFICE[kind];
+      const { nodes, urls } = await parse(new Uint8Array(await blob.arrayBuffer()));
       mine.urls = urls;
       mine.node = el('div', {},
         el('div', { className: 'doc-hint' },
-          el('p', { textContent: 'Vereinfachte Ansicht: Schriftarten, Seitenumbrüche, Kopf- und Fußzeilen fehlen. Für das Original herunterladen und in Word, LibreOffice oder Google Docs öffnen.' }),
+          el('p', { textContent: `Vereinfachte Ansicht: ${missing} fehlen. Für das Original herunterladen und in ${apps} öffnen.` }),
           button('download', 'Herunterladen', { onclick: () => download(item) })),
-        el('div', { className: 'paper' }, ...nodes.map(fromMarkdown)));
+        el('div', { className }, ...nodes.map(fromMarkdown)));
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
       // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.

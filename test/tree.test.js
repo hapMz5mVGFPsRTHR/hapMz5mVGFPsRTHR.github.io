@@ -60,6 +60,8 @@ test('Vorschau', () => {
   assert.equal(previewKind('a.html', 1), 'text');
   assert.equal(previewKind('a.zip', 1), null);
   assert.equal(previewKind('Bericht.DOCX', 5 * MB), 'docx');
+  assert.equal(previewKind('Noten.xlsx', MB), 'xlsx');
+  assert.equal(previewKind('Vortrag.pptx', MB), 'pptx');
   assert.equal(previewKind('alt.doc', 1), null);
   assert.equal(previewKind('a.pdf', 26 * MB), null);
   assert.equal(previewKind('a.txt', 2 * MB), null);

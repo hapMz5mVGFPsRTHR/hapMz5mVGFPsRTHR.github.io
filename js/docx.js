@@ -181,3 +181,6 @@ export async function parseDocx(bytes) {
   }
   return { nodes: blocks(body, doc), urls };
 }
+
+// Excel und PowerPoint sind innen genauso gebaut (ZIP mit XML); js/office.js nutzt diese Leser mit.
+export { unzip, parseXml, kids, kid, find, make };

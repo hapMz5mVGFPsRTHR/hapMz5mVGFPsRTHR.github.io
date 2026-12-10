@@ -58,6 +58,8 @@ button.danger, button.danger:hover:not(:disabled) { border-color: var(--danger);
 .icon.code { color: var(--blue); }
 .icon.archive { color: var(--amber); }
 .icon.word { color: var(--blue); }
+.icon.sheet { color: var(--accent); }
+.icon.slides { color: var(--amber); }
 .icon.media { color: var(--violet); }
 
 #app { flex: 1; min-height: 0; }
@@ -83,7 +85,7 @@ header button { flex: none; }
 /* Tiefe Ebenen rücken weniger ein, damit der Name des innersten Ordners lesbar bleibt. */
 #tree ul ul ul ul { margin-left: .375rem; padding-left: .25rem; }
 #tree button { min-height: 2.125rem; border: 0; background: none; }
-#tree .tree-tools { display: flex; justify-content: flex-end; gap: .25rem; margin: -.5rem 0 .25rem; }
+#tree .tree-tools { position: sticky; top: -1rem; z-index: 1; display: flex; justify-content: flex-end; gap: .25rem; margin: -1rem -.75rem .25rem; padding: .25rem .75rem; background: var(--side); }
 #tree .tree-tools button { width: 2rem; min-height: 2rem; padding: 0; color: var(--muted); }
 #tree .tree-tools button:hover { color: var(--text); }
 .row { position: relative; display: flex; margin-bottom: 1px; }
@@ -107,7 +109,7 @@ main {
   overflow: hidden;
   padding: 2rem 1.5rem 0 3rem;
 }
-.side-sizer { grid-area: 1 / 2 / 3 / 3; justify-self: start; margin: 0 0 0 calc(-1.5rem - 4px); }
+.side-sizer { grid-area: 1 / 2 / 3 / 3; justify-self: start; z-index: 2; margin: -2rem 0 0 -4px; }
 @media (min-width: 70.01rem) {
   .side-closed main { grid-template-columns: minmax(0, 1fr) 0; }
   .side-closed aside { visibility: hidden; }
@@ -120,15 +122,13 @@ h1:focus { outline: none; }
 .crumbs button:hover:not(:disabled) { background: none; color: var(--accent); }
 .crumbs button:not(:last-child)::after { content: '›'; margin-right: .5rem; }
 
-.body { grid-area: body; display: flex; min-width: 0; min-height: 0; }
+.body { grid-area: body; position: relative; min-width: 0; min-height: 0; }
 
 /* Ansichten nebeneinander, jede mit Tabs */
-.pane { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; }
+.pane { position: absolute; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .pane.target { outline: 2px dashed var(--accent); outline-offset: -2px; border-radius: .5rem; }
-.split { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; }
-.split.column { flex-direction: column; }
-.pane-sizer { flex: none; width: 9px; margin: 0 .25rem; cursor: col-resize; touch-action: none; background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat; }
-.column > .pane-sizer { width: auto; height: 9px; margin: .25rem 0; cursor: row-resize; background-size: 100% 1px; }
+.pane-sizer { position: absolute; z-index: 1; cursor: col-resize; touch-action: none; background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat; }
+.pane-sizer.column { cursor: row-resize; background-size: 100% 1px; }
 .pane-sizer:hover { background-color: var(--accent); }
 
 /* Ziehen: Vorschau am Mauszeiger und Markierung, wo es landet */
@@ -157,6 +157,24 @@ dialog { width: min(32rem, calc(100vw - 2rem)); }
 .paper td p { margin: 0; }
 .paper img { max-width: 100%; height: auto; }
 .paper a { color: #0563c1; }
+
+/* Excel: Gitter mit Spaltenbuchstaben und Zeilennummern */
+.content > .sheet-view { max-width: none; }
+.sheet-view h2 { margin: 1.5rem 0 .5rem; font-size: 1.125rem; }
+.sheet-view h2:first-child { margin-top: 0; }
+.sheet-view .grid { max-height: 70vh; overflow: auto; border: 1px solid var(--line); border-radius: .5rem; }
+.sheet-view table { border-collapse: collapse; font-size: .875rem; }
+.sheet-view :is(td, th) { min-width: 4rem; max-width: 20rem; padding: .25rem .5rem; border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; }
+.sheet-view th { position: sticky; top: 0; background: var(--side); color: var(--muted); font-weight: 500; }
+.sheet-view tbody th { left: 0; min-width: 2.5rem; text-align: right; }
+
+/* PowerPoint: jede Folie als Karte */
+.slides-view { display: grid; gap: 1.25rem; }
+.slide { display: grid; gap: .5rem; padding: 1.5rem 2rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--card); }
+.slide small { color: var(--muted); font-size: .75rem; }
+.slide h3 { font-size: 1.375rem; }
+.slide p { white-space: pre-wrap; }
+.slide img { max-height: 24rem; object-fit: contain; }
 .tabs { display: flex; flex: none; align-items: flex-end; gap: 2px; overflow-x: auto; border-bottom: 1px solid var(--line); }
 .tab { display: flex; flex: none; align-items: center; max-width: 15rem; border-radius: .5rem .5rem 0 0; }
 .tab:hover, .tab:has(> [aria-current=true]) { background: var(--hover); }
@@ -237,7 +255,8 @@ article table { display: block; overflow: auto; border-collapse: collapse; }
 article :is(th, td) { padding: .5rem .875rem; border: 1px solid var(--line); text-align: left; }
 article th { background: var(--side); }
 
-aside { grid-area: side; align-self: start; max-height: 100%; overflow: auto; display: grid; gap: 1.75rem; font-size: .875rem; }
+/* Rechte Spalte sieht aus wie der Ordnerbaum: reicht bis oben und an den Rand, dunkler Hintergrund */
+aside { grid-area: side; align-self: stretch; align-content: start; overflow: auto; display: grid; gap: 1.75rem; margin: -2rem -1.5rem 0 0; padding: 1.5rem .75rem 3rem; border-left: 1px solid var(--line); background: var(--side); font-size: .875rem; }
 aside section { display: grid; gap: 1px; }
 aside h2 { margin-bottom: .375rem; padding: 0 .5rem; font-size: .875rem; font-weight: 600; }
 aside p { margin-bottom: .375rem; padding: 0 .5rem; color: var(--muted); }
@@ -268,7 +287,7 @@ dialog form input, dialog form select { width: 100%; }
   main { grid-template: "head" auto "side" auto "body" 1fr / minmax(0, 1fr); padding: 1.5rem 1.5rem 0; }
   .side-sizer { display: none; }
   .head { margin-bottom: 1rem; }
-  aside { gap: .5rem; margin-bottom: 1rem; max-height: 9rem; }
+  aside { align-self: start; gap: .5rem; margin: 0 0 1rem; padding: 0; max-height: 9rem; border: 0; background: none; }
   aside section { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; }
   aside h2, aside .outline { display: none; }
   aside p { margin: 0; padding: 0 .5rem 0 0; }
@@ -293,6 +312,7 @@ dialog form input, dialog form select { width: 100%; }
   .menu-open main { visibility: hidden; }
   main { padding: 1rem 1rem 0; }
   .pane:not(.focused), .pane-sizer, .tab-split { display: none; }
+  .pane.focused { inset: 0 !important; width: auto !important; height: auto !important; }
   h1 { font-size: 1.5rem; }
   button, input, select, #tree button, aside button { min-height: 2.75rem; }
   .row .toggle { width: 2.25rem; }
