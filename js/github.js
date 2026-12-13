@@ -1,12 +1,17 @@
 // Liest und schreibt Dateien über die GitHub-API, direkt aus dem Browser.
 import {
-  ADMIN, KEEP, KEY_FILE, PARTS, PART_SIZE, REPO_LIMIT,
+  ADMIN, KEEP, KEY_FILE, MB, PARTS, PART_SIZE, REPO_LIMIT,
   baseName, isAdmin, cleanName, isTaken, join, makeBatches, takenPaths, toItems, uniquePath,
 } from './tree.js';
+import { makeZip } from './zip.js';
 
 const API = 'https://api.github.com';
 const REPO_PREFIX = 'data-';
 const ADMIN_REPO = 'data-admin';
+// Hierhin kommt eine Kopie von allem, was gelöscht wird. Beginnt nicht mit „data-“, die Seite zeigt es also nie an.
+const ARCHIVE_REPO = 'archiv';
+const ARCHIVE_FILES = 1000;
+const ARCHIVE_SIZE = 1024 * MB;
 // Was geändert wurde, steht im Verlauf. Namen aus dem Admin-Bereich nicht.
 const describe = (verb, paths) => (paths.some(isAdmin) ? verb : `${verb}: ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ` und ${paths.length - 5} weitere` : ''}`);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -34,6 +39,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
   // Stand vom letzten Laden. Alle Repos werden nur bei load() gelesen (Seite öffnen, F5),
   // nach einer Änderung nur das geänderte Repo. Gespeichert wird trotzdem immer gegen den frischen Stand.
   let repos = null;
+  let archive = null;
   const needLock = () => {
     if (!lock) throw new Error('Der Admin-Bereich ist gesperrt.');
     return lock;
@@ -69,9 +75,11 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
   // Jedes Repo, dessen Name mit "data-" beginnt, ist automatisch Speicher.
   async function readRepos() {
     const found = [];
+    archive = null;
     for (let page = 1, list; page === 1 || list.length === 100; page++) {
       list = await api('GET', `/user/repos?affiliation=owner&per_page=100&page=${page}`);
       found.push(...list.filter(r => r.name.startsWith(REPO_PREFIX)));
+      archive ??= list.find(r => r.name === ARCHIVE_REPO) ?? null;
     }
     if (!found.length) throw new Error('Kein Speicher gefunden. Bitte im GitHub-Account ein privates Repo mit dem Namen „data-1“ anlegen.');
     found.sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }));
@@ -190,10 +198,46 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
     return paths;
   }
 
+  const readBlob = async (repo, sha) => (await request('GET', `/repos/${repo}/git/blobs/${sha}`, undefined, 'application/vnd.github.raw+json')).blob();
+
+  // Kopiert Dateien vor dem Löschen ins Archiv, bei einem Fehler wird nicht gelöscht.
+  // Mehrere kommen zusammen in eine ZIP: GitHub erlaubt nur etwa 80 neue Dateien pro Minute.
+  // Admin-Dateien bleiben, wie sie sind: verschlüsselt. Sonst könnte sie jeder mit dem Link im Archiv lesen.
+  async function copyToArchive(items, name, onProgress) {
+    if (items.length > ARCHIVE_FILES || items.reduce((sum, i) => sum + i.size, 0) > ARCHIVE_SIZE)
+      throw new Error(`Zu viel auf einmal fürs Archiv. Bitte in Teilen löschen, höchstens ${ARCHIVE_FILES} Dateien und 1 GB.`);
+    const files = items.flatMap(i => i.blobs.map(b => ({ repo: i.repo, ...b, item: i })));
+    const waiting = [...files];
+    let done = 0;
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      for (let file; (file = waiting.shift());) {
+        file.blob = await readBlob(file.repo, file.sha);
+        onProgress(++done / files.length / 2);
+      }
+    }));
+    let uploads = files.map(f => ({ path: f.path, blob: f.blob }));
+    if (items.length > 1) {
+      // In der ZIP sind große Dateien wieder ganz. Verschlüsselte Teile lassen sich nicht aneinanderhängen.
+      const whole = items.flatMap(i => (isAdmin(i.path) ? files.filter(f => f.item === i).map(f => ({ name: f.path, blob: f.blob }))
+        : [{ name: i.path, blob: new Blob(files.filter(f => f.item === i).map(f => f.blob)) }]));
+      const zip = await makeZip(whole);
+      uploads = [];
+      for (let start = 0; start < zip.size; start += PART_SIZE)
+        uploads.push({ path: `${name}.zip${zip.size > PART_SIZE ? `${PARTS}/${String(uploads.length + 1).padStart(3, '0')}` : ''}`, blob: zip.slice(start, start + PART_SIZE) });
+    }
+    if (archive.size === 0) await initRepo({ ...archive, empty: true });
+    const stamp = new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll(':', '-');
+    const entries = [];
+    for (const { path, blob } of uploads) {
+      entries.push({ path: `${stamp}/${path}`, sha: (await git(archive, 'POST', 'blobs', { content: await toBase64(blob), encoding: 'base64' })).sha });
+      onProgress(0.5 + entries.length / uploads.length / 2);
+    }
+    await commit(archive, describe('Gelöscht', items.map(i => i.path)), () => entries);
+  }
+
   async function download(item) {
     const parts = [];
-    for (const { sha } of item.blobs)
-      parts.push(await (await request('GET', `/repos/${item.repo}/git/blobs/${sha}`, undefined, 'application/vnd.github.raw+json')).blob());
+    for (const { sha } of item.blobs) parts.push(await readBlob(item.repo, sha));
     const blob = new Blob(parts);
     if (blob.size !== item.size) throw new Error(`„${item.name}“ kam nicht vollständig an. Bitte noch einmal versuchen.`);
     if (!isAdmin(item.path)) return blob;
@@ -372,13 +416,17 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       return paths;
     },
 
-    // path: ein Pfad oder mehrere. Pro Repo ein Commit.
-    async remove(path) {
+    // path: ein Pfad oder mehrere. Vorher eine Kopie ins Archiv, dann pro Repo ein Commit. Liefert, ob es ein Archiv gab.
+    async remove(path, onProgress = () => {}) {
       const list = [path].flat();
       const mine = b => list.some(p => belongsTo(p)(b));
       const repos = await cached();
       const missing = list.find(p => !repos.some(r => r.blobs.some(belongsTo(p))));
       if (missing !== undefined) throw gone(missing);
+      // Frisch lesen: Was andere inzwischen hineingelegt haben, gehört auch ins Archiv.
+      if (archive) for (const repo of repos.filter(r => r.blobs.some(mine))) setBlobs(repo, await readTree(repo, repo.default_branch));
+      const doomed = allItems().filter(i => i.name !== KEEP && i.blobs.some(mine));
+      if (archive && doomed.length) await copyToArchive(doomed, list.length === 1 ? baseName(list[0]) : 'Auswahl', onProgress);
       for (const repo of repos.filter(r => r.blobs.some(mine))) {
         await commit(repo, describe('Löschen', list), blobs => {
           const found = blobs.filter(mine);
@@ -386,6 +434,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
           return found.map(b => ({ path: b.path, sha: null }));
         });
       }
+      return Boolean(archive);
     },
   };
 }

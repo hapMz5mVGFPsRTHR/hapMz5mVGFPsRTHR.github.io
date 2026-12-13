@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MB, toItems, listFolder, search, cleanName, uniquePath, makeBatches, previewKind } from '../js/tree.js';
+import { MB, toItems, listFolder, search, cleanName, uniquePath, makeBatches, previewKind, tagsOf, plainName, withTags, allTags, parseTags, sameFolders, searchFolders } from '../js/tree.js';
 
 const b = (path, size = 1) => ({ path, sha: path, size });
 
@@ -65,4 +65,24 @@ test('Vorschau', () => {
   assert.equal(previewKind('alt.doc', 1), null);
   assert.equal(previewKind('a.pdf', 26 * MB), null);
   assert.equal(previewKind('a.txt', 2 * MB), null);
+});
+
+test('Tags stehen im Namen', () => {
+  assert.deepEqual(tagsOf('CN [AIB] [SPO4]'), ['AIB', 'SPO4']);
+  assert.deepEqual(tagsOf('Liste [alt und neu]'), []);
+  assert.equal(plainName('Skript [SPO4].pdf'), 'Skript.pdf');
+  assert.equal(plainName('[SPO4]'), '[SPO4]');
+  assert.equal(withTags('CN [AIB]', ['SEB', 'AIB']), 'CN [SEB] [AIB]');
+  assert.equal(withTags('Skript [SPO4].pdf', ['SPO5'], true), 'Skript [SPO5].pdf');
+  assert.equal(withTags('Mathe 1.5 [A]', []), 'Mathe 1.5');
+  assert.deepEqual(parseTags('aib, SPO 4;[neu], Neu', ['AIB', 'SPO4']), ['AIB', 'SPO4', 'Neu']);
+});
+
+test('Gleiche Ordner und Ordnersuche achten auf Tags', () => {
+  const items = toItems('data-1', [b('SE/CN [AIB] [SEB]/a.pdf'), b('TE/CNC/b.pdf'), b('TE/x [aib].pdf')]);
+  assert.deepEqual(sameFolders(items, ' cn [XY]'), ['SE/CN [AIB] [SEB]']);
+  assert.deepEqual(sameFolders(items, ''), []);
+  assert.deepEqual(allTags(items), ['AIB', 'SEB']);
+  assert.deepEqual(searchFolders(items, '[aib]'), ['SE/CN [AIB] [SEB]']);
+  assert.deepEqual(search(items, '[SEB]').map(i => i.name), ['a.pdf']);
 });

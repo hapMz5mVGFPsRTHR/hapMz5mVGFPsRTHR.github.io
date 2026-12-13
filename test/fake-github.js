@@ -112,6 +112,7 @@ export function fakeGitHub(repos) {
   return {
     log,
     repo: name => state.get(name),
+    blobs: name => new Map([...objects.get(objects.get(state.get(name).head).tree)].map(([path, sha]) => [path, objects.get(sha)])),
     addRepo: name => state.set(name, { head: null, size: 0 }),
     beforeNextRefUpdate: fn => (hook = fn),
     // after: so viele passende Anfragen gehen vorher noch durch

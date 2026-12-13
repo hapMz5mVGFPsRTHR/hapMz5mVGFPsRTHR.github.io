@@ -1,7 +1,7 @@
 // Oberfläche: links der Ordnerbaum, in der Mitte Tabs (auch nebeneinander), rechts Aktionen und Dateitypen.
 // Dateinamen und Inhalte kommen nur als Text in die Seite, nie als HTML:
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
-import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search, uniquePath } from './tree.js';
+import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, allTags, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, parseTags, plainName, previewKind, sameFolders, search, searchFolders, tagsOf, uniquePath, withTags } from './tree.js';
 import { parseMarkdown } from './markdown.js';
 import { parseDocx } from './docx.js';
 import { parsePptx, parseXlsx } from './office.js';
@@ -32,6 +32,7 @@ const ICONS = {
   remove: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5',
   plus: 'M12 5v14M5 12h14',
   close: 'M6 6l12 12M18 6L6 18',
+  tag: 'M4 4h8l8 8-8 8-8-8zM8 8h.01',
   split: 'M4 4h16v16H4zM12 4v16',
   check: 'M5 12l5 5 9-10',
   history: 'M4 12a8 8 0 1 0 3-6.2M4 4v4h4M12 8v4l3 2',
@@ -96,6 +97,8 @@ const countFiles = n => `${n} ${n === 1 ? 'Datei' : 'Dateien'}`;
 const contents = ({ folders, files }) => [folders.length && `${folders.length} Ordner`, files.length && countFiles(files.length)].filter(Boolean).join(' · ') || 'leer';
 // Der unsichtbare Ordner .admin heißt auf der Seite „Admin“.
 const pretty = path => path.replace(/^\.admin(?=\/|$)/, 'Admin');
+// Name ohne Tags, die Tags dahinter als kleine Schilder.
+const named = name => [el('span', { textContent: plainName(name) }), ...tagsOf(name).map(t => el('b', { className: 'tag', textContent: t }))];
 const label = path => baseName(pretty(path));
 const route = path => (path ? pretty(path).replaceAll('/', ' › ') : 'Alle Bereiche');
 const atMost = (list, n) => (list.length > n ? [...list.slice(0, n), `und ${list.length - n} weitere`] : list);
@@ -567,7 +570,8 @@ export function startApp(client, root) {
     for (const ext of types) if (!found.has(ext)) types.delete(ext);
 
     const focused = item && !query ? showFile(item, current())
-      : query || types.size ? showFiles(types.size ? scope.filter(i => types.has(extension(i.name))) : scope)
+      : query || types.size ? showFiles(types.size ? scope.filter(i => types.has(extension(i.name))) : scope,
+        query && !types.size && !period ? searchFolders(items, query).filter(f => !searchIn || f.startsWith(searchIn + '/')) : [])
         : showFolder(folder);
     for (const group of groups()) {
       const tab = activeTab(group);
@@ -578,7 +582,7 @@ export function startApp(client, root) {
 
     const below = !query && search(items, '').some(i => (!folder || i.path.startsWith(folder + '/')) && parentOf(i.path) !== folder);
     renderSide(query ? null : item, query ? '' : path, found, below, query, folder);
-    loadDates(query ? (period || sort.by === 'date' ? hits : []) : groups().flatMap(g => {
+    loadDates(query ? (period || sort.by === 'date' || hits.length <= 100 ? hits : []) : groups().flatMap(g => {
       const p = activeTab(g).path;
       return fileAt(p) ? [] : g === focus && types.size ? scope : listFolder(items, p).files;
     }));
@@ -736,7 +740,7 @@ export function startApp(client, root) {
   function branch(folder) {
     const { folders, files } = listFolder(items, folder);
     const link = (target, name, iconName, isFolder) => {
-      const node = button(selected.has(target) ? 'check' : iconName, name, { className: 'link', title: name, 'data-key': target, ...entry(target, isFolder) });
+      const node = el('button', { type: 'button', className: 'link', title: name, 'data-key': target, ...entry(target, isFolder) }, icon(selected.has(target) ? 'check' : iconName), ...named(name));
       if (target === path) node.setAttribute('aria-current', 'page');
       if (selected.has(target)) node.classList.add('selected');
       return node;
@@ -775,30 +779,32 @@ export function startApp(client, root) {
   });
 
   function fileRow(item, showPath) {
-    const name = el('span', { textContent: item.name });
+    const [name, ...tags] = named(item.name);
     if (showPath) name.append(el('small', { textContent: pretty(parentOf(item.path)).replaceAll('/', ' › ') }));
     return el('li', { className: selected.has(item.path) ? 'selected' : '' }, checkbox(item.path, item.name),
       el('button', { type: 'button', title: item.name, 'data-key': item.path, ...entry(item.path, false) },
-        icon(iconFor(extension(item.name))), name, el('span', { className: 'date', textContent: formatDate(dates.get(item.path)) }), el('span', { className: 'size', textContent: formatSize(realSize(item)) })));
+        icon(iconFor(extension(item.name))), name, ...tags, el('span', { className: 'date', textContent: formatDate(dates.get(item.path)) }), el('span', { className: 'size', textContent: formatSize(realSize(item)) })));
   }
 
-  const showFiles = files => (files.length ? [columns(), el('ul', { className: 'files' }, ...sorted(files).map(f => fileRow(f, true)))]
+  function folderRow(target, showPath) {
+    const [name, ...tags] = named(label(target));
+    if (showPath) name.append(el('small', { textContent: route(parentOf(target)) }));
+    return el('li', { className: selected.has(target) ? 'selected' : '' }, checkbox(target, label(target)),
+      el('button', { type: 'button', title: label(target), 'data-key': target, ...entry(target, true) },
+        icon(target === ADMIN ? 'lock' : 'folder'), name, ...tags, el('span', { className: 'size', textContent: contents(listFolder(items, target)) })));
+  }
+
+  const showFiles = (files, folders = []) => (files.length || folders.length ? [columns(), el('ul', { className: 'files' }, ...folders.map(f => folderRow(f, true)), ...sorted(files).map(f => fileRow(f, true)))]
     : [note(period && [...dates.values()].includes(null) ? 'Änderungsdatum wird geladen …' : 'Nichts gefunden.')]);
 
   function showFolder(folder) {
     const { folders, files } = listFolder(items, folder);
     if (sort.by === 'name' && sort.down) folders.reverse();
-    const row = name => {
-      const target = join(folder, name);
-      return el('li', { className: selected.has(target) ? 'selected' : '' }, checkbox(target, label(target)),
-        el('button', { type: 'button', title: label(target), 'data-key': target, ...entry(target, true) },
-          icon(target === ADMIN ? 'lock' : 'folder'), el('span', { textContent: label(target) }), el('span', { className: 'size', textContent: contents(listFolder(items, target)) })));
-    };
     const parts = [];
     // Sehr viele Ordner würden die Dateien weit nach unten schieben.
     const hide = files.length && folders.length > FEW_FOLDERS && !unfolded.has(folder);
     if (folders.length || files.length) parts.push(columns());
-    if (folders.length) parts.push(el('ul', { className: 'files' }, ...(hide ? folders.slice(0, FEW_FOLDERS) : folders).map(row)));
+    if (folders.length) parts.push(el('ul', { className: 'files' }, ...(hide ? folders.slice(0, FEW_FOLDERS) : folders).map(name => folderRow(join(folder, name), false))));
     if (hide) parts.push(button('expand', `Alle ${folders.length} Ordner zeigen`, { className: 'more', 'data-key': 'more', onclick: () => {
       unfolded.add(folder);
       render();
@@ -934,6 +940,7 @@ export function startApp(client, root) {
     else if (target) sections.push(section(`${item ? 'Datei' : 'Ordner'} „${label(target)}“`, 'actions',
       ...(item ? [el('p', { textContent: `${typeLabel(extension(item.name))}, ${formatSize(realSize(item))}` }), action('download', 'Herunterladen', () => download(item))] : [action('download', 'Als ZIP herunterladen', () => downloadAll([target]))]),
       action('rename', 'Umbenennen', () => rename(target)),
+      action('tag', 'Tags', () => editTags(target)),
       action('move', 'Verschieben', () => move([target])),
       action('remove', 'Löschen', () => remove([target])),
       action('split', 'Daneben öffnen', () => openIn(focus, 'right', [target]))));
@@ -946,6 +953,20 @@ export function startApp(client, root) {
         focus.content.querySelectorAll('[data-path]').forEach(n => selected.add(n.getAttribute('data-path')));
         render();
       })));
+
+    // Ein Klick sucht nach dem Tag, mehrere grenzen weiter ein.
+    const tags = item ? [] : allTags(items);
+    const words = query.split(/\s+/).filter(Boolean);
+    if (tags.length) sections.push(section('Tags', 'tag-list', el('div', {}, ...tags.map(tag => {
+      const at = words.findIndex(w => w.toLowerCase() === `[${tag}]`.toLowerCase());
+      return el('button', {
+        type: 'button', className: 'tag', textContent: tag, 'data-key': 'tag ' + tag, 'aria-pressed': String(at >= 0),
+        onclick: () => {
+          searchBox.value = (at < 0 ? [...words, `[${tag}]`] : words.toSpliced(at, 1)).join(' ');
+          searchBox.oninput();
+        },
+      });
+    }))));
 
     const view = views.get(current().id);
     const headings = item && (view?.node.matches('article') || view?.node.querySelector('.paper')) ? [...view.node.querySelectorAll('h2, h3')] : [];
@@ -1255,7 +1276,22 @@ export function startApp(client, root) {
     const tab = current();
     const before = tab.path;
     const parent = fileAt(before) ? parentOf(before) : before;
-    const name = await ask({ title: 'Neuer Ordner', field: el('input', { required: true, 'aria-label': 'Name des Ordners' }), confirm: 'Anlegen' });
+    // Schon beim Tippen zeigen, wo es den Ordner schon gibt. Kein Verbot: „Übungen“ darf es in jedem Fach geben.
+    const hint = el('div', { className: 'hint', hidden: true, role: 'status' });
+    const input = el('input', { required: true, 'aria-label': 'Name des Ordners', oninput: () => {
+      const same = sameFolders(items, input.value);
+      hint.hidden = !same.length;
+      hint.replaceChildren(
+        el('p', { textContent: `„${plainName(input.value.trim())}“ gibt es schon. Gehört derselbe Inhalt zu mehreren Studiengängen, dann bitte nicht doppelt anlegen, sondern dort einen Tag ergänzen.` }),
+        ...same.slice(0, 5).map(f => button('folder', route(f), { title: 'Diesen Ordner öffnen', onclick: () => {
+          hint.closest('dialog').close();
+          open(f);
+        } })),
+        ...(same.length > 5 ? [el('p', { textContent: `und ${same.length - 5} weitere` })] : []));
+    } });
+    const field = el('div', { className: 'route' }, input, hint);
+    Object.defineProperty(field, 'value', { get: () => input.value });
+    const name = await ask({ title: 'Neuer Ordner', field, confirm: 'Anlegen' });
     if (name !== null) run('Ordner wird angelegt …', async () => {
       await client.createFolder(parent, name);
       // Danach den neuen Ordner zeigen, wenn inzwischen niemand woanders hingegangen ist.
@@ -1272,6 +1308,38 @@ export function startApp(client, root) {
       await client.move(path, parentOf(path), name);
       follow(path, join(parentOf(path), cleanName(name)));
     }, { done: 'Umbenannt.' });
+  }
+
+  async function editTags(path) {
+    const known = allTags(items);
+    const input = el('input', { value: tagsOf(baseName(path)).join(', '), placeholder: 'mit Komma trennen', 'aria-label': 'Tags', oninput: () => fill() });
+    // Vorhandene Tags zum Anklicken, damit nicht „SPO4“ und „Spo-4“ nebeneinander entstehen.
+    const chips = el('div', { className: 'chips' });
+    const fill = () => {
+      const mine = parseTags(input.value, known);
+      swap(chips, ...known.map(tag => el('button', {
+        type: 'button', className: 'tag', textContent: tag, 'data-key': tag, 'aria-pressed': String(mine.includes(tag)),
+        onclick: () => {
+          input.value = (mine.includes(tag) ? mine.filter(t => t !== tag) : [...mine, tag]).join(', ');
+          fill();
+        },
+      })));
+    };
+    fill();
+    const field = el('div', { className: 'route' }, input, ...(known.length ? [el('p', { textContent: 'Schon vorhanden, zum Anklicken:' }), chips] : []));
+    Object.defineProperty(field, 'value', { get: () => parseTags(input.value, known) });
+    const isFile = Boolean(fileAt(path));
+    const tags = await ask({
+      title: `Tags für „${plainName(baseName(path))}“`,
+      text: isFile ? 'Gilt nur für diese Datei. Meist reicht ein Tag am Ordner.' : 'Gilt für den Ordner und alles darin. Die Tags stehen in eckigen Klammern im Namen.',
+      field, confirm: 'Speichern',
+    });
+    if (tags === null) return;
+    const name = withTags(baseName(path), tags, isFile);
+    if (name !== baseName(path)) run('Tags werden gespeichert …', async () => {
+      await client.move(path, parentOf(path), name);
+      follow(path, join(parentOf(path), cleanName(name)));
+    }, { done: 'Tags sind gespeichert.' });
   }
 
   function moveItems(paths, target) {
@@ -1331,12 +1399,18 @@ export function startApp(client, root) {
     const files = paths.filter(p => fileAt(p)).length + inside;
     const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
     const list = atMost(paths.map(p => `${fileAt(p) ? 'Datei' : 'Ordner'}: ${route(p)}`), 8);
-    const text = `${paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird' : `Das wird mit allem darin (${countFiles(files)})`} für alle gelöscht. Über „Verlauf und Gelöschtes“ oben rechts lässt es sich zurückholen.`;
+    const text = `${paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird' : `Das wird mit allem darin (${countFiles(files)})`} für alle gelöscht. Vorher kommt eine Kopie ins Archiv. Über „Verlauf und Gelöschtes“ oben rechts lässt es sich zurückholen.`;
     // Tabs mit Gelöschtem zeigen danach von selbst den nächsten Ordner darüber.
     if (await ask({ title: `${what} löschen?`, list, text, confirm: 'Löschen', danger: true })) run('Wird gelöscht …', async () => {
-      await client.remove(paths);
+      progress.value = 0;
+      progress.hidden = false;
+      const archived = await client.remove(paths, share => {
+        progress.value = share;
+        say(`Wird ins Archiv kopiert … ${Math.round(share * 100)} %`);
+      });
       selected.clear();
-    }, { done: 'Gelöscht.' });
+      return archived ? 'Gelöscht, eine Kopie liegt im Archiv.' : 'Gelöscht. Es gibt keine Kopie im Archiv, weil der Link das Repo „archiv“ nicht erreicht. Zurückholen geht über den Verlauf.';
+    });
   }
 
   // --- Ereignisse ---

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { randomFillSync } from 'node:crypto';
 import { createClient } from '../js/github.js';
 import { MB, REPO_LIMIT } from '../js/tree.js';
+import { createKeyFile } from '../js/lock.js';
+import { unzip } from '../js/docx.js';
 import { fakeGitHub } from './fake-github.js';
 
 const TOKEN = 'geheimer-schluessel';
@@ -327,4 +329,41 @@ test('Datum der letzten Änderung, über 100 Dateien hinweg und nur einmal gefra
   assert.ok(dates.get('SE/neu.txt') > dates.get('SE/149.txt') && dates.get('SE/149.txt') > 0);
   await client.dates(items);
   assert.equal(gh.log.filter(l => l === 'POST /graphql').length, 2);
+});
+
+const archived = gh => {
+  const tree = gh.blobs('archiv');
+  return { paths: [...tree.keys()].filter(p => p !== 'README.md').map(p => p.replace(/^\d{4}-\d\d-\d\d \d\d-\d\d-\d\d\//, '')), of: end => tree.get([...tree.keys()].find(p => p.endsWith(end))) };
+};
+
+test('Löschen legt vorher eine Kopie ins Archiv: eine Datei einzeln, ein Ordner als ZIP', async () => {
+  const { gh, client } = setup({ 'data-1': { 'SE/a.txt': 'A', 'SE/X/b.txt': 'B', 'SE/X/g.zip.~parts/001': '1', 'SE/X/g.zip.~parts/002': '2' }, archiv: {} });
+  assert.ok((await paths(client)).every(p => p.startsWith('SE/')));
+  assert.equal(await client.remove('SE/a.txt'), true);
+  // Von jemand anderem nach dem Laden dazugelegt, muss auch ins Archiv
+  await createClient({ token: TOKEN, fetch: gh.fetch }).upload([new File(['C'], 'c.txt')], 'SE/X');
+  await client.remove('SE/X');
+  assert.deepEqual(archived(gh).paths, ['SE/a.txt', 'X.zip']);
+  assert.equal(new TextDecoder().decode(archived(gh).of('a.txt')), 'A');
+  const text = async name => (await unzip(archived(gh).of('X.zip'), name)).text();
+  assert.deepEqual([await text('SE/X/b.txt'), await text('SE/X/g.zip'), await text('SE/X/c.txt')], ['B', '12', 'C']);
+  assert.deepEqual(await paths(client), []);
+});
+
+test('Admin-Dateien bleiben im Archiv verschlüsselt', async () => {
+  const { gh, client } = setup({ 'data-1': {}, archiv: {} });
+  client.setLock((await createKeyFile('ein langes Passwort')).lock);
+  await client.upload([new File(['geheim'], 'a.txt')], '.admin');
+  await client.load();
+  await client.remove('.admin/a.txt');
+  assert.deepEqual(archived(gh).paths, ['.admin/a.txt']);
+  assert.ok(!new TextDecoder().decode(archived(gh).of('a.txt')).includes('geheim'));
+});
+
+test('Klappt die Kopie nicht, wird nichts gelöscht', async () => {
+  const { gh, client } = setup({ 'data-1': { 'SE/a.txt': 'A' }, archiv: {} });
+  await client.load();
+  gh.failNext('archiv/git/blobs', 500);
+  await assert.rejects(client.remove('SE/a.txt'), /500/);
+  assert.deepEqual(await paths(client), ['SE/a.txt']);
 });

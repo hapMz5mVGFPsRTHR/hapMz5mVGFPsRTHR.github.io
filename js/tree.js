@@ -70,6 +70,47 @@ export function search(items, query) {
     .sort((a, b) => byName(a.path, b.path));
 }
 
+// Tags stehen in eckigen Klammern im Namen: „CN [AIB] [SEB]“. So überstehen sie Verschieben und Umbenennen ohne Zusatzdatei,
+// und die Suche findet auch alles in einem Ordner mit Tag, weil sie den ganzen Pfad durchsucht.
+const TAG = /\s*\[([^[\]\s]+)\]/g;
+export const tagsOf = name => [...name.matchAll(TAG)].map(m => m[1]);
+export const plainName = name => name.replace(TAG, '').trim() || name;
+export function withTags(name, tags, isFile) {
+  const plain = plainName(name);
+  const dot = isFile ? plain.lastIndexOf('.') : -1;
+  const end = dot > 0 ? dot : plain.length;
+  return plain.slice(0, end) + tags.map(t => ` [${t}]`).join('') + plain.slice(end);
+}
+
+// Alle Tags, jeder einmal. Die Schreibweise, die zuerst kommt, gilt.
+export function allTags(items) {
+  const tags = new Map();
+  for (const path of [...allFolders(items), ...items.map(i => i.path)])
+    for (const tag of tagsOf(baseName(path))) if (!tags.has(fold(tag))) tags.set(fold(tag), tag);
+  return [...tags.values()].sort(byName);
+}
+
+// Eingabe wie „aib, SPO 4“ wird zu ['AIB', 'SPO4'], wenn es AIB schon gibt. Leerzeichen und Klammern gehen in Tags nicht.
+export function parseTags(text, known) {
+  const tags = new Map();
+  for (const part of text.split(/[,;]/)) {
+    const tag = part.replace(/[\s[\]]/g, '');
+    if (tag) tags.set(fold(tag), known.find(k => fold(k) === fold(tag)) ?? tag);
+  }
+  return [...tags.values()];
+}
+
+// Ordner, die ohne ihre Tags genauso heißen.
+export function sameFolders(items, name) {
+  const wanted = fold(plainName(name.trim()));
+  return wanted ? allFolders(items).filter(f => fold(plainName(baseName(f))) === wanted) : [];
+}
+
+export function searchFolders(items, query) {
+  const words = fold(query).split(/\s+/).filter(Boolean);
+  return allFolders(items).filter(f => words.every(w => fold(f).includes(w)) && words.some(w => fold(baseName(f)).includes(w)));
+}
+
 export function cleanName(name) {
   const clean = name.normalize('NFC').trim();
   if (!clean || /[/\\]/.test(clean) || ['.', '..', '.git', KEEP].includes(clean.toLowerCase()) || clean.endsWith(PARTS) || clean.toLowerCase().startsWith(ADMIN))
