@@ -7,6 +7,8 @@ import {
 const API = 'https://api.github.com';
 const REPO_PREFIX = 'data-';
 const ADMIN_REPO = 'data-admin';
+// Was geändert wurde, steht im Verlauf. Namen aus dem Admin-Bereich nicht.
+const describe = (verb, paths) => (paths.some(isAdmin) ? verb : `${verb}: ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ` und ${paths.length - 5} weitere` : ''}`);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 async function toBase64(blob) {
@@ -94,7 +96,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       const target = uniquePath(path, taken);
       try {
         const { commit } = await api('PUT', `/repos/${repo.full_name}/contents/${target.split('/').map(encodeURIComponent).join('/')}`,
-          { message: 'Upload', content: await toBase64(blob) });
+          { message: describe('Upload', [target]), content: await toBase64(blob) });
         setBlobs(repo, await readTree(repo, commit.tree.sha));
         return target;
       } catch (error) {
@@ -174,7 +176,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       uploads.push({ name: cleanName(file.name), shas });
     }
     let paths;
-    await commit(repo, 'Upload', blobs => {
+    await commit(repo, describe('Upload', files.map(f => join(folder, cleanName(f.name)))), blobs => {
       const taken = takenPaths([...otherItems(repos, repo), ...toItems(repo.full_name, blobs)]);
       paths = [];
       return uploads.flatMap(({ name, shas }) => {
@@ -198,6 +200,20 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
     const plain = [];
     for (const part of parts) plain.push(await needLock().decrypt(part));
     return new Blob(plain);
+  }
+
+  const dates = new Map(); // Zeitpunkt der letzten Änderung, je Datei und Inhalt
+  const dateKey = item => `${item.repo} ${item.blobs[0].path} ${item.blobs[0].sha}`;
+
+  // Vergleicht den Stand vor und nach einer Änderung. Verschobenes ist kein Verlust: Derselbe Inhalt liegt danach woanders.
+  async function difference({ repo, parent, sha }) {
+    const visible = b => b.path !== KEY_FILE && (lock || !isAdmin(b.path));
+    const [before, after] = (await Promise.all([parent ? readTree(repo, parent) : [], readTree(repo, sha)])).map(list => list.filter(visible));
+    const [had, has] = [before, after].map(list => new Map(list.map(b => [b.path, b])));
+    const added = after.filter(b => !had.has(b.path));
+    const gained = new Set(added.map(b => b.sha));
+    const removed = before.filter(b => !has.has(b.path));
+    return { added, removed, lost: removed.filter(b => !gained.has(b.sha) || baseName(b.path) === KEEP) };
   }
 
   return {
@@ -256,7 +272,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       if (isTaken(target, takenPaths(allItems()))) throw new Error(`„${baseName(target)}“ gibt es schon.`);
       let tree = repo.default_branch;
       try {
-        ({ commit: { tree: { sha: tree } } } = await api('PUT', `/repos/${repo.full_name}/contents/${join(target, KEEP).split('/').map(encodeURIComponent).join('/')}`, { message: 'Neuer Ordner', content: '' }));
+        ({ commit: { tree: { sha: tree } } } = await api('PUT', `/repos/${repo.full_name}/contents/${join(target, KEEP).split('/').map(encodeURIComponent).join('/')}`, { message: describe('Neuer Ordner', [target]), content: '' }));
       } catch (error) {
         if (error.status !== 422) throw error; // 422: jemand hat genau diesen Ordner gerade auch angelegt
       }
@@ -285,7 +301,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       // Vorab geprüft und fest: Bei mehreren Repos ist das Ziel nach dem ersten Commit schon da.
       const others = new Map(affected.map(r => [r, otherItems(repos, r).filter(i => !mine(i))]));
       for (const repo of affected) {
-        await commit(repo, 'Verschieben', blobs => {
+        await commit(repo, describe('Verschieben', moves.map(m => m.from)) + (moves.some(m => isAdmin(m.from)) ? '' : ` → ${many ? parent || 'Alle Bereiche' : moves[0]?.target}`), blobs => {
           const taken = takenPaths([...others.get(repo), ...toItems(repo.full_name, blobs.filter(b => !mine(b)))]);
           const changes = moves.flatMap(({ from, target, mine, isFile }) => {
             const found = blobs.filter(mine);
@@ -301,6 +317,61 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       }
     },
 
+    // Wann die Dateien zuletzt geändert (oder verschoben) wurden, als Map Pfad → Zeit. Bis zu 100 Dateien pro Anfrage.
+    async dates(list) {
+      for (const [repo, missing] of Map.groupBy(list.filter(i => !dates.has(dateKey(i))), i => i.repo)) {
+        const [owner, name] = repo.split('/');
+        for (let start = 0; start < missing.length; start += 100) {
+          const part = missing.slice(start, start + 100);
+          const query = `query($owner:String!,$name:String!,${part.map((_, i) => `$p${i}:String!`).join(',')}){repository(owner:$owner,name:$name){defaultBranchRef{target{...on Commit{${
+            part.map((_, i) => `f${i}:history(first:1,path:$p${i}){nodes{committedDate}}`).join(' ')}}}}}}`;
+          const { data } = await api('POST', '/graphql', { query, variables: { owner, name, ...Object.fromEntries(part.map((item, i) => ['p' + i, item.blobs[0].path])) } });
+          const found = data?.repository?.defaultBranchRef?.target;
+          part.forEach((item, i) => dates.set(dateKey(item), Date.parse(found?.[`f${i}`]?.nodes[0]?.committedDate) || 0));
+        }
+      }
+      return new Map(list.map(i => [i.path, dates.get(dateKey(i))]));
+    },
+
+    // Die letzten Änderungen aus allen Repos, neueste zuerst.
+    async history() {
+      const lists = await Promise.all((await cached()).filter(r => !r.empty).map(async repo =>
+        (await api('GET', `/repos/${repo.full_name}/commits?per_page=50`)).map(({ sha, parents, commit: { message, committer } }) =>
+          ({ repo, sha, parent: parents[0]?.sha, message: message.split('\n')[0], time: Date.parse(committer.date) }))));
+      return lists.flat().filter(c => c.parent && c.message !== 'Start').sort((a, b) => b.time - a.time).slice(0, 100);
+    },
+
+    // Was eine Änderung hinzugefügt und entfernt hat; lost ist wirklich gelöscht und lässt sich wiederherstellen.
+    async changes(entry) {
+      const { added, removed, lost } = await difference(entry);
+      const names = blobs => toItems(entry.repo.full_name, blobs).map(i => i.path);
+      return { added: names(added), removed: names(removed), lost: names(lost) };
+    },
+
+    // Holt Gelöschtes an den alten Ort zurück. Ist der Name inzwischen vergeben, wird hochgezählt, nie überschrieben.
+    async restore(entry) {
+      const { lost } = await difference(entry);
+      const others = otherItems(await cached(), entry.repo);
+      const paths = [];
+      await commit(entry.repo, describe('Wiederhergestellt', toItems(entry.repo.full_name, lost).map(i => i.path)), blobs => {
+        const now = [...others, ...toItems(entry.repo.full_name, blobs)];
+        const taken = takenPaths(now);
+        paths.length = 0;
+        const changes = toItems(entry.repo.full_name, lost).flatMap(item => {
+          if (item.name === KEEP && isTaken(item.path, taken)) return [];
+          const parent = now.find(i => item.path.startsWith(i.path + '/'));
+          if (parent) throw new Error(`„${parent.name}“ ist inzwischen eine Datei. Bitte zuerst umbenennen.`);
+          const path = uniquePath(item.path, taken);
+          taken.push(path);
+          paths.push(path);
+          return item.blobs.map(b => ({ path: path + b.path.slice(item.path.length), sha: b.sha }));
+        });
+        if (!changes.length) throw new Error('Das ist alles schon wieder da.');
+        return changes;
+      });
+      return paths;
+    },
+
     // path: ein Pfad oder mehrere. Pro Repo ein Commit.
     async remove(path) {
       const list = [path].flat();
@@ -309,7 +380,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       const missing = list.find(p => !repos.some(r => r.blobs.some(belongsTo(p))));
       if (missing !== undefined) throw gone(missing);
       for (const repo of repos.filter(r => r.blobs.some(mine))) {
-        await commit(repo, 'Löschen', blobs => {
+        await commit(repo, describe('Löschen', list), blobs => {
           const found = blobs.filter(mine);
           if (!found.length) throw gone(list[0]);
           return found.map(b => ({ path: b.path, sha: null }));

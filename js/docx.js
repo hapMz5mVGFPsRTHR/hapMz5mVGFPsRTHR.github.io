@@ -1,7 +1,8 @@
 // Eigene Vorschau für Word-Dateien (.docx), ohne fremde Bibliothek.
 // Kann: Überschriften, Absätze mit Ausrichtung, fett/kursiv/unterstrichen/durchgestrichen, Schriftfarbe und -größe,
 // Listen, Tabellen, Bilder und Links (nur http/https).
-// shortcut: keine Schriftarten, Seitenumbrüche, Kopf-/Fußzeilen, Textfelder oder Listennummern; reicht zum Lesen.
+// Seiten: Word merkt sich, wo es zuletzt umgebrochen hat (lastRenderedPageBreak); daraus werden einzelne Blätter.
+// shortcut: keine Schriftarten, Kopf-/Fußzeilen, Textfelder oder Listennummern; reicht zum Lesen.
 // Liefert Knoten { tag, props, children } wie parseMarkdown, die Seite baut daraus DOM ohne HTML.
 
 const LIMIT = 50 * 1024 * 1024;
@@ -64,6 +65,7 @@ const find = (node, name) => kid(node, name) ?? node.children.reduce((hit, c) =>
 const val = node => node?.attrs['w:val'];
 const on = flag => flag && !['0', 'false', 'off', 'none'].includes(val(flag));
 const make = (tag, children, props = {}) => ({ tag, props, children });
+const BREAK = make('page', []); // Seitenumbruch, taucht nie in der Seite auf
 const ALIGN = { center: 'center', right: 'right', end: 'right', both: 'justify', distribute: 'justify' };
 
 // Nur geprüfte Werte kommen in Stilangaben: Farbe als Hex, Größe als Zahl.
@@ -85,7 +87,7 @@ function content(node, doc) {
     if (child.name === 'w:hyperlink') {
       const href = doc.links.get(child.attrs['r:id']);
       const inner = content(child, doc);
-      out.push(...(/^https?:\/\//i.test(href ?? '') ? [make('a', inner, { href })] : inner));
+      out.push(...(/^https?:\/\//i.test(href ?? '') ? [make('a', inner.filter(n => n !== BREAK), { href })] : inner));
     } else if (['w:ins', 'w:smartTag', 'w:sdt', 'w:sdtContent', 'w:fldSimple'].includes(child.name)) out.push(...content(child, doc));
     else if (child.name === 'w:r') out.push(...run(child, doc));
   }
@@ -98,13 +100,24 @@ function run(node, doc) {
   for (const part of node.children) {
     if (part.name === 'w:t') parts.push(part.children.join(''));
     else if (part.name === 'w:tab') parts.push('\t');
+    else if (part.name === 'w:lastRenderedPageBreak' || (part.name === 'w:br' && part.attrs['w:type'] === 'page')) parts.push(BREAK);
     else if (part.name === 'w:br' || part.name === 'w:cr') parts.push(make('br', []));
     else if (part.name === 'w:drawing' || part.name === 'w:pict') {
       const image = picture(part, doc);
       if (image) parts.push(image);
     }
   }
-  let nodes = parts;
+  return split(parts).flatMap((nodes, i) => [...(i ? [BREAK] : []), ...(nodes.length ? format(nodes, props) : [])]);
+}
+
+// Teilt eine Liste an den Seitenumbrüchen.
+function split(nodes) {
+  const out = [[]];
+  for (const node of nodes) node === BREAK ? out.push([]) : out.at(-1).push(node);
+  return out;
+}
+
+function format(nodes, props) {
   const style = runStyle(props);
   if (style) nodes = [make('span', nodes, { style })];
   if (on(kid(props, 'w:i'))) nodes = [make('em', nodes)];
@@ -129,33 +142,48 @@ function blocks(node, doc) {
     if (child.name === 'w:tbl') {
       list = null;
       out.push(make('table', [make('tbody', kids(child, 'w:tr').map(row =>
-        make('tr', kids(row, 'w:tc').map(cell => make('td', blocks(cell, doc))))))]));
+        make('tr', kids(row, 'w:tc').map(cell => make('td', blocks(cell, doc).filter(n => n !== BREAK))))))]));
     } else if (child.name === 'w:sdt') {
       out.push(...blocks(kid(child, 'w:sdtContent') ?? NONE, doc));
     } else if (child.name === 'w:p') {
       const props = kid(child, 'w:pPr') ?? NONE;
-      const inner = content(child, doc);
+      const [inner, ...later] = split(content(child, doc));
+      if (on(kid(props, 'w:pageBreakBefore'))) {
+        list = null;
+        out.push(BREAK);
+      }
       if (kid(props, 'w:numPr')) {
-        if (!list) out.push(list = make('ul', []));
-        list.children.push(make('li', inner));
+        [inner, ...later].forEach((part, i) => {
+          if (i) {
+            list = null;
+            out.push(BREAK);
+            if (!part.length) return;
+          } else if (later.length && !part.length) return;
+          if (!list) out.push(list = make('ul', []));
+          list.children.push(make('li', part));
+        });
         continue;
       }
       list = null;
       const align = ALIGN[val(kid(props, 'w:jc'))];
       // Leere Absätze sind in Word Abstand; eine leere Zeile hält ihn.
-      if (!inner.length) {
+      if (!inner.length && !later.length) {
         out.push(make('p', [make('br', [])]));
         continue;
       }
       // Formatvorlagen heißen je nach Sprache „Heading1“ oder „berschrift1“ (Überschrift ohne Ü).
       const style = /^(?:heading|berschrift|title|titel)\s*(\d?)$/i.exec(val(kid(props, 'w:pStyle')) ?? '');
-      out.push(make(style ? 'h' + Math.min(6, Number(style[1] || 1) + 1) : 'p', inner, align ? { style: `text-align: ${align}` } : {}));
+      const tag = style ? 'h' + Math.min(6, Number(style[1] || 1) + 1) : 'p';
+      [inner, ...later].forEach((part, i) => {
+        if (i) out.push(BREAK);
+        if (part.length) out.push(make(tag, part, align ? { style: `text-align: ${align}` } : {}));
+      });
     }
   }
   return out;
 }
 
-// Liefert die Knoten und die Bild-Adressen (blob:), die die Seite wieder freigeben muss.
+// Liefert ein Blatt (section) je Seite, ob die Umbrüche von Word stammen (paged) und die Bild-Adressen (blob:), die die Seite wieder freigeben muss.
 export async function parseDocx(bytes) {
   const text = async name => (await unzip(bytes, name))?.text();
   const xml = await text('word/document.xml');
@@ -179,7 +207,8 @@ export async function parseDocx(bytes) {
       }
     }
   }
-  return { nodes: blocks(body, doc), urls };
+  const pages = split(blocks(body, doc)).filter(page => page.length);
+  return { nodes: pages.map(page => make('section', page, { className: 'a4' })), urls, paged: xml.includes('<w:lastRenderedPageBreak') };
 }
 
 // Excel und PowerPoint sind innen genauso gebaut (ZIP mit XML); js/office.js nutzt diese Leser mit.

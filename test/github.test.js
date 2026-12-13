@@ -285,3 +285,46 @@ test('Nach dem Laden: neuer Ordner und kleine Datei mit je höchstens 2 Anfragen
   assert.ok(!moved.some(l => l.includes('/user/repos')), moved.join('\n'));
   assert.deepEqual(client.items().map(i => i.path).filter(p => !p.endsWith('.gitkeep')).sort(), ['SE/Neu/a.txt', 'SE/x.txt']);
 });
+
+test('Gelöschtes steht im Verlauf und lässt sich wiederherstellen, ohne etwas zu überschreiben', async () => {
+  const { client } = setup({ 'data-1': { 'SE/X/a.txt': 'alt', 'SE/X/gross.zip.~parts/001': '1', 'SE/X/gross.zip.~parts/002': '2', 'SE/b.txt': 'b' }, 'data-2': null });
+  await client.load();
+  await client.remove('SE/X');
+  await client.upload([new File(['neu'], 'a.txt')], 'SE/X');
+  const entry = (await client.history()).find(c => c.message === 'Löschen: SE/X');
+  assert.deepEqual((await client.changes(entry)).lost.sort(), ['SE/X/a.txt', 'SE/X/gross.zip']);
+  assert.deepEqual((await client.restore(entry)).sort(), ['SE/X/a (2).txt', 'SE/X/gross.zip']);
+  assert.equal(await textOf(client, 'SE/X/a.txt'), 'neu');
+  assert.equal(await textOf(client, 'SE/X/a (2).txt'), 'alt');
+  assert.equal(await textOf(client, 'SE/X/gross.zip'), '12');
+});
+
+test('Verschobenes zählt im Verlauf nicht als gelöscht', async () => {
+  const { client } = setup({ 'data-1': { 'SE/a.txt': 'a' } });
+  await client.load();
+  await client.move('SE/a.txt', 'TE', 'a.txt');
+  const [entry] = await client.history();
+  assert.equal(entry.message, 'Verschieben: SE/a.txt → TE/a.txt');
+  assert.deepEqual(await client.changes(entry), { added: ['TE/a.txt'], removed: ['SE/a.txt'], lost: [] });
+});
+
+test('Verlauf verrät ohne Passwort nichts aus dem Admin-Bereich', async () => {
+  const { client } = setup({ 'data-1': { '.admin/geheim.txt': 'x', 'SE/a.txt': 'a' } });
+  await client.load();
+  await client.remove('.admin/geheim.txt');
+  const [entry] = await client.history();
+  assert.equal(entry.message, 'Löschen');
+  assert.deepEqual(await client.changes(entry), { added: [], removed: [], lost: [] });
+});
+
+test('Datum der letzten Änderung, über 100 Dateien hinweg und nur einmal gefragt', async () => {
+  const { gh, client } = setup({ 'data-1': Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`SE/${i}.txt`, 'x' + i])) });
+  await client.load();
+  await client.upload([new File(['neu'], 'neu.txt')], 'SE');
+  const items = client.items();
+  const dates = await client.dates(items);
+  assert.equal(dates.size, 151);
+  assert.ok(dates.get('SE/neu.txt') > dates.get('SE/149.txt') && dates.get('SE/149.txt') > 0);
+  await client.dates(items);
+  assert.equal(gh.log.filter(l => l === 'POST /graphql').length, 2);
+});

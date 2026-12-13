@@ -1,11 +1,12 @@
 // Oberfläche: links der Ordnerbaum, in der Mitte Tabs (auch nebeneinander), rechts Aktionen und Dateitypen.
 // Dateinamen und Inhalte kommen nur als Text in die Seite, nie als HTML:
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
-import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search } from './tree.js';
+import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, previewKind, search, uniquePath } from './tree.js';
 import { parseMarkdown } from './markdown.js';
 import { parseDocx } from './docx.js';
 import { parsePptx, parseXlsx } from './office.js';
 import { createKeyFile, unlock } from './lock.js';
+import { makeZip } from './zip.js';
 
 const ICONS = {
   folder: 'M3 6h6l2 2h10v11H3z',
@@ -33,6 +34,7 @@ const ICONS = {
   close: 'M6 6l12 12M18 6L6 18',
   split: 'M4 4h16v16H4zM12 4v16',
   check: 'M5 12l5 5 9-10',
+  history: 'M4 12a8 8 0 1 0 3-6.2M4 4v4h4M12 8v4l3 2',
 };
 const MIME = {
   pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
@@ -51,9 +53,14 @@ const FILE_ICONS = {
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'jar'],
 };
 const MAX_GROUPS = 6;
+// Eine ZIP entsteht im Arbeitsspeicher des Browsers, und jede Datei kostet eine Anfrage (5.000 pro Stunde für alle zusammen).
+const ZIP_FILES = 1000;
+const ZIP_SIZE = 1024 * MB;
+const FEW_FOLDERS = 8; // so viele Ordner stehen höchstens vor den Dateien, der Rest klappt auf
+const PERIODS = { 0: 'Egal wann', 7: 'Letzte 7 Tage', 30: 'Letzte 30 Tage', 365: 'Letztes Jahr' };
 // Eigene Vorschauen für Office-Dateien: Leser, Aussehen, was fehlt, womit man das Original öffnet.
 const OFFICE = {
-  docx: [parseDocx, 'paper', 'Schriftarten, Seitenumbrüche, Kopf- und Fußzeilen', 'Word, LibreOffice oder Google Docs'],
+  docx: [parseDocx, 'paper', 'Schriftarten, genaue Seitenumbrüche, Kopf- und Fußzeilen', 'Word, LibreOffice oder Google Docs'],
   xlsx: [parseXlsx, 'sheet-view', 'Formeln, Zahlenformate (Datum erscheint als Zahl), Farben und Diagramme', 'Excel, LibreOffice oder Google Tabellen'],
   pptx: [parsePptx, 'slides-view', 'Anordnung, Farben, Formen und Animationen', 'PowerPoint, LibreOffice oder Google Präsentationen'],
 };
@@ -90,10 +97,14 @@ const contents = ({ folders, files }) => [folders.length && `${folders.length} O
 // Der unsichtbare Ordner .admin heißt auf der Seite „Admin“.
 const pretty = path => path.replace(/^\.admin(?=\/|$)/, 'Admin');
 const label = path => baseName(pretty(path));
+const route = path => (path ? pretty(path).replaceAll('/', ' › ') : 'Alle Bereiche');
+const atMost = (list, n) => (list.length > n ? [...list.slice(0, n), `und ${list.length - n} weitere`] : list);
 // Jedes verschlüsselte Teil ist 28 Byte größer (Zufallswert und Prüfsumme).
 const realSize = item => item.size - (isAdmin(item.path) ? 28 * item.blobs.length : 0);
 const passwordField = (name, autocomplete) => el('input', { type: 'password', required: true, autocomplete, 'aria-label': name });
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+
+const formatDate = (time, withTime) => (time ? new Date(time).toLocaleString('de', { dateStyle: 'medium', ...(withTime ? { timeStyle: 'short' } : {}) }) : '');
 
 function formatSize(bytes) {
   if (bytes < 1024) return bytes + ' B';
@@ -128,7 +139,13 @@ export function startApp(client, root) {
   let lock = null; // offener Admin-Bereich
   let keySha = null; // Stand der Schlüsseldatei beim Öffnen
   let path = ''; // was im gewählten Tab offen ist: Ordner oder Datei
-  let type = null; // gewählter Dateityp
+  const types = new Set(); // gewählte Dateitypen, leer = alle
+  let sort = { by: 'name', down: false };
+  let searching = false;
+  let searchIn = ''; // Suche nur in diesem Ordner
+  let period = 0; // Suche nur in Dateien der letzten n Tage, 0 = alle
+  let dates = new Map(); // letzte Änderung je Pfad, kommt nach der Liste
+  const unfolded = new Set(); // Ordner, deren viele Unterordner ganz zu sehen sind
   let deep = false; // Dateitypen auch aus Unterordnern
   let busy = false;
   let sayTimer;
@@ -144,14 +161,15 @@ export function startApp(client, root) {
   const selected = new Set();
   let anchor = null; // Ausgangspunkt für Umschalt-Klick
 
-  const menuButton = el('button', { type: 'button', className: 'menu', 'aria-label': 'Ordner anzeigen', 'aria-expanded': 'false', 'aria-controls': 'tree', onclick: () => showMenu(!menuOpen()) }, icon('menu'));
+  const menuButton = el('button', { type: 'button', className: 'menu', 'aria-label': 'Ordner anzeigen', 'aria-expanded': 'false', 'aria-controls': 'tree', onclick: () => (innerWidth > 704 ? treeWidth(288) : showMenu(!menuOpen())) }, icon('menu'));
   const searchBox = el('input', { type: 'search', placeholder: 'Suchen', 'aria-label': 'Dateien suchen' });
   const picker = el('input', { type: 'file', multiple: true, hidden: true });
   const uploadButton = button('upload', 'Hochladen', { className: 'primary', onclick: () => picker.click() });
   const folderButton = button('add', 'Neuer Ordner', { className: 'new', 'aria-label': 'Neuer Ordner', onclick: newFolder });
+  const historyButton = iconButton('history', 'Verlauf und Gelöschtes', { className: 'admin', onclick: showHistory });
   const adminButton = el('button', { type: 'button', className: 'admin', onclick: toggleAdmin }, icon('lock'));
-  const tree = el('nav', { id: 'tree', 'aria-label': 'Ordner' });
-  const sizer = el('div', { className: 'sizer', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Breite der Ordnerleiste', title: 'Ziehen, um die Breite zu ändern' });
+  const tree = el('nav', { id: 'tree', 'aria-label': 'Ordner', 'data-drop': '' });
+  const sizer = el('div', { className: 'sizer', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Breite der Ordnerleiste', title: 'Ziehen, um die Ordnerleiste breiter, schmaler oder ganz zu zu machen. Doppelklick: auf oder zu.' });
   const sideSizer = el('div', { className: 'sizer side-sizer', role: 'separator', tabIndex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Breite der rechten Spalte', title: 'Ziehen, um die rechte Spalte breiter, schmaler oder ganz zu zu machen. Doppelklick: auf oder zu.' });
   const crumbs = el('nav', { className: 'crumbs', 'aria-label': 'Pfad' });
   const title = el('h1', { tabIndex: -1 });
@@ -164,7 +182,7 @@ export function startApp(client, root) {
   const zoneBox = el('div', { className: 'zone', hidden: true });
   root.classList.add('app');
   root.replaceChildren(
-    el('header', {}, menuButton, el('button', { type: 'button', className: 'brand', textContent: 'Dateiablage', onclick: () => open('') }), searchBox, adminButton, folderButton, uploadButton, picker),
+    el('header', {}, menuButton, el('button', { type: 'button', className: 'brand', textContent: 'Dateiablage', onclick: () => open('') }), searchBox, historyButton, adminButton, folderButton, uploadButton, picker),
     tree, sizer, page, el('div', { className: 'toast' }, status, progress), ghost, zoneBox,
   );
 
@@ -172,24 +190,29 @@ export function startApp(client, root) {
   function setWidth(name, px, min, max) {
     const width = Math.round(clamp(px, min, max));
     root.style.setProperty(name, width + 'px');
-    if (name === '--aside') root.classList.toggle('side-closed', width === 0);
+    root.classList.toggle(name === '--aside' ? 'side-closed' : 'tree-closed', width === 0);
     localStorage.setItem('ablage' + name, width);
   }
-  const treeWidth = px => setWidth('--tree', px, 160, innerWidth * 0.6);
-  // Unter 80 px klappt die rechte Spalte ganz zu, dann hat eine Vorschau die volle Breite.
-  const sideWidth = px => setWidth('--aside', px < 80 ? 0 : px, 0, innerWidth * 0.4);
+  // Schmaler wird keine Leiste, sonst sind die Namen nicht mehr lesbar. Wer deutlich weiter zieht, klappt sie ganz zu.
+  const MIN_WIDTH = 208;
+  const snap = px => (px < MIN_WIDTH / 2 ? 0 : Math.max(px, MIN_WIDTH));
+  // Mit den Pfeiltasten geht es an der Mindestbreite direkt ganz zu und wieder auf.
+  const stepped = (width, step) => (width + step < MIN_WIDTH ? (step < 0 ? 0 : MIN_WIDTH) : width + step);
+  const treeWidth = px => setWidth('--tree', snap(px), 0, innerWidth * 0.6);
+  const sideWidth = px => setWidth('--aside', snap(px), 0, innerWidth * 0.4);
   if (localStorage.getItem('ablage--tree')) treeWidth(Number(localStorage.getItem('ablage--tree')));
   if (localStorage.getItem('ablage--aside')) sideWidth(Number(localStorage.getItem('ablage--aside')));
   dragHandle(sizer, event => treeWidth(event.clientX - root.getBoundingClientRect().left));
   dragHandle(sideSizer, event => sideWidth(page.getBoundingClientRect().right - parseFloat(getComputedStyle(page).paddingRight) - event.clientX));
   sizer.onkeydown = event => {
     const step = { ArrowLeft: -16, ArrowRight: 16 }[event.key];
-    if (step) treeWidth(tree.offsetWidth + step);
+    if (step) treeWidth(stepped(root.classList.contains('tree-closed') ? 0 : tree.offsetWidth, step));
   };
   sideSizer.onkeydown = event => {
     const step = { ArrowLeft: 16, ArrowRight: -16 }[event.key];
-    if (step) sideWidth((root.classList.contains('side-closed') ? 64 : side.offsetWidth) + step);
+    if (step) sideWidth(stepped(root.classList.contains('side-closed') ? 0 : side.offsetWidth, step));
   };
+  sizer.ondblclick = () => treeWidth(root.classList.contains('tree-closed') ? 288 : 0);
   sideSizer.ondblclick = () => sideWidth(root.classList.contains('side-closed') ? 208 : 0);
 
   const menuOpen = () => root.classList.contains('menu-open');
@@ -273,9 +296,16 @@ export function startApp(client, root) {
     group.active = id;
     focus = group;
     selected.clear();
-    type = null;
-    searchBox.value = '';
+    resetFilter();
     render();
+  }
+
+  function resetFilter(keepText = false) {
+    types.clear();
+    searching = keepText;
+    if (!keepText) searchBox.value = '';
+    searchIn = '';
+    period = 0;
   }
 
   function closeTab(group, id) {
@@ -381,21 +411,41 @@ export function startApp(client, root) {
 
   function dragFrom(event, what) {
     if (event.button !== 0 || event.pointerType === 'touch' || busy || event.ctrlKey || event.shiftKey || event.metaKey) return;
-    const source = event.currentTarget;
     const [x0, y0] = [event.clientX, event.clientY];
+    let [x, y] = [x0, y0];
     let started = false;
+    let scroller;
+    let hovered = null; // Ordner unter der Maus, und seit wann
+    let since = 0;
+    // Am oberen und unteren Rand des Baums scrollt er weiter, und ein zugeklappter Ordner unter der Maus klappt nach kurzer Zeit auf.
+    const tick = () => {
+      const box = tree.getBoundingClientRect();
+      if (what.tab || x < box.left || x > box.right || y < box.top || y > box.bottom) return (hovered = null);
+      const before = tree.scrollTop;
+      if (y < box.top + 48) tree.scrollTop -= 12;
+      else if (y > box.bottom - 48) tree.scrollTop += 12;
+      if (tree.scrollTop !== before) aimAt(x, y, what);
+      if (aim?.folder !== hovered) [hovered, since] = [aim?.folder, Date.now()];
+      else if (hovered && !expanded.has(hovered) && Date.now() - since > 700) {
+        expanded.add(hovered);
+        fillTree();
+        aimAt(x, y, what);
+      }
+    };
     const move = e => {
       if (!started) {
         if (Math.hypot(e.clientX - x0, e.clientY - y0) < 6) return;
         started = true;
         // Pointer-Capture: Auch über einem PDF kommen die Mausbewegungen weiter hier an.
-        source.setPointerCapture(e.pointerId);
-        ghost.textContent = what.tab ? what.name : what.paths.length === 1 ? label(what.paths[0]) : `${what.paths.length} Einträge`;
+        // An der Seite selbst, nicht am Eintrag: Der wird ersetzt, wenn der Baum beim Ziehen aufklappt.
+        root.setPointerCapture(e.pointerId);
+        scroller = setInterval(tick, 30);
         ghost.hidden = false;
         root.classList.add('dragging');
       }
       ghost.style.translate = `${e.clientX + 14}px ${e.clientY + 12}px`;
-      aimAt(e.clientX, e.clientY, what);
+      [x, y] = [e.clientX, e.clientY];
+      aimAt(x, y, what);
     };
     const stop = e => {
       if (e.type === 'keydown' && e.key !== 'Escape') return;
@@ -404,6 +454,7 @@ export function startApp(client, root) {
       removeEventListener('pointercancel', stop);
       removeEventListener('keydown', stop, true);
       if (!started) return;
+      clearInterval(scroller);
       const target = aim;
       aimAt(null);
       ghost.hidden = true;
@@ -431,14 +482,20 @@ export function startApp(client, root) {
     marked = aim = null;
     zoneBox.hidden = true;
     if (x === null) return;
+    const name = what.tab ? what.name : what.paths.length === 1 ? label(what.paths[0]) : `${what.paths.length} Einträge`;
     const under = document.elementFromPoint(x, y);
     const folder = what.paths && under?.closest('[data-drop]');
     if (folder) {
       const to = folder.getAttribute('data-drop');
-      if (what.paths.some(p => to === p || to.startsWith(p + '/') || isAdmin(to) !== isAdmin(p))) return;
+      const place = to ? `„${label(to)}“` : 'Alle Bereiche';
+      const no = what.paths.every(p => parentOf(p) === to) ? `liegt schon in ${place}`
+        : what.paths.some(p => to === p || to.startsWith(p + '/') || isAdmin(to) !== isAdmin(p) || (!to && fileAt(p))) ? 'geht hier nicht hin' : '';
+      ghost.textContent = `${name} ${no || `nach ${place} verschieben`}`;
+      if (no) return;
       aim = { folder: to };
-      marked = folder;
-      folder.classList.add('target');
+      // Im Baum gehört der ganze Ast zum Ordner, hervorgehoben wird nur seine Zeile.
+      marked = folder.matches('li') ? folder.firstChild : folder;
+      marked.classList.add('target');
       return;
     }
     const area = body.getBoundingClientRect();
@@ -448,7 +505,7 @@ export function startApp(client, root) {
       return Math.hypot(Math.max(r.left - x, 0, x - r.right), Math.max(r.top - y, 0, y - r.bottom));
     };
     const group = groups().find(g => g.el === under?.closest('.pane')) ?? (inBody ? groups().sort((a, b) => distance(a) - distance(b))[0] : null);
-    if (!group) return;
+    if (!group) return void (ghost.textContent = name);
     const box = group.el.getBoundingClientRect();
     const fx = (x - box.left) / box.width;
     const fy = (y - box.top) / box.height;
@@ -456,6 +513,7 @@ export function startApp(client, root) {
     // Den einzigen Tab einer Ansicht neben sich selbst zu legen geht nicht; er bleibt, wo er ist.
     if (what.tab && group === what.group && group.tabs.length === 1) zone = 'center';
     aim = { group, zone };
+    ghost.textContent = `${name} ${zone === 'center' ? 'hier' : 'daneben'} öffnen`;
     const [l, t, w, h] = { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], top: [0, 0, 1, 0.5], bottom: [0, 0.5, 1, 0.5], center: [0, 0, 1, 1] }[zone];
     Object.assign(zoneBox.style, { left: box.left + l * box.width + 'px', top: box.top + t * box.height + 'px', width: w * box.width + 'px', height: h * box.height + 'px' });
     zoneBox.hidden = false;
@@ -479,7 +537,7 @@ export function startApp(client, root) {
     folderButton.disabled = busy || !items || Boolean(query);
     uploadButton.disabled = busy || !items || Boolean(query) || !folder;
     uploadButton.title = folder ? `In „${label(folder)}“ hochladen` : 'Zum Hochladen zuerst einen Ordner öffnen';
-    adminButton.disabled = busy || !items;
+    adminButton.disabled = historyButton.disabled = busy || !items;
     adminButton.title = lock ? 'Admin-Modus beenden' : 'Admin-Modus';
     adminButton.setAttribute('aria-label', adminButton.title);
     adminButton.setAttribute('aria-pressed', String(Boolean(lock)));
@@ -503,12 +561,13 @@ export function startApp(client, root) {
     title.textContent = query ? `Suche nach „${query}“` : path ? label(path) : 'Alle Bereiche';
 
     const inFolder = i => (deep ? !folder || i.path.startsWith(folder + '/') : parentOf(i.path) === folder);
-    const scope = search(items, query).filter(i => query || inFolder(i));
-    const types = Map.groupBy(scope, i => extension(i.name));
-    if (!types.has(type)) type = null;
+    const hits = search(items, query).filter(i => (query ? !searchIn || i.path.startsWith(searchIn + '/') : inFolder(i)));
+    const scope = query && period ? hits.filter(i => dates.get(i.path) >= Date.now() - period * 86_400_000) : hits;
+    const found = Map.groupBy(scope, i => extension(i.name));
+    for (const ext of types) if (!found.has(ext)) types.delete(ext);
 
     const focused = item && !query ? showFile(item, current())
-      : query || type !== null ? showFiles(type === null ? scope : types.get(type))
+      : query || types.size ? showFiles(types.size ? scope.filter(i => types.has(extension(i.name))) : scope)
         : showFolder(folder);
     for (const group of groups()) {
       const tab = activeTab(group);
@@ -518,7 +577,43 @@ export function startApp(client, root) {
     layoutPanes();
 
     const below = !query && search(items, '').some(i => (!folder || i.path.startsWith(folder + '/')) && parentOf(i.path) !== folder);
-    renderSide(query ? null : item, query ? '' : path, types, below);
+    renderSide(query ? null : item, query ? '' : path, found, below, query, folder);
+    loadDates(query ? (period || sort.by === 'date' ? hits : []) : groups().flatMap(g => {
+      const p = activeTab(g).path;
+      return fileAt(p) ? [] : g === focus && types.size ? scope : listFolder(items, p).files;
+    }));
+  }
+
+  // Das Datum steht nicht in der Dateiliste von GitHub, es kommt nachträglich. Klappt es nicht, fehlt nur die Angabe.
+  function loadDates(list) {
+    const missing = list.filter(i => !dates.has(i.path));
+    if (!missing.length) return;
+    for (const i of missing) dates.set(i.path, null); // null: ist unterwegs
+    const mine = dates;
+    client.dates(missing).catch(() => new Map(missing.map(i => [i.path, 0]))).then(result => {
+      if (mine !== dates) return;
+      for (const [p, time] of result) dates.set(p, time);
+      render();
+    });
+  }
+
+  function sorted(files) {
+    if (sort.by === 'name') return sort.down ? [...files].reverse() : files;
+    const value = sort.by === 'size' ? i => i.size : i => dates.get(i.path) ?? 0;
+    return [...files].sort((a, b) => (value(a) - value(b)) * (sort.down ? -1 : 1));
+  }
+
+  // Kopf der Liste: ein Klick sortiert, der zweite dreht um.
+  function columns() {
+    const column = (by, name) => el('button', {
+      type: 'button', className: by, 'data-key': 'sort ' + by, title: `Nach ${name} sortieren`, 'aria-pressed': String(sort.by === by),
+      textContent: name + (sort.by === by ? (sort.down ? ' ↓' : ' ↑') : ''),
+      onclick: () => {
+        sort = { by, down: sort.by === by ? !sort.down : by !== 'name' };
+        render();
+      },
+    });
+    return el('div', { className: 'columns' }, column('name', 'Name'), column('date', 'Geändert'), column('size', 'Größe'));
   }
 
   function makeGroup(group) {
@@ -656,7 +751,7 @@ export function startApp(client, root) {
           fillTree();
         },
       }, icon('chevron'));
-      return el('li', {}, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder', true)), ...(isOpen ? [branch(target)] : []));
+      return el('li', { 'data-drop': target }, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder', true)), ...(isOpen ? [branch(target)] : []));
     };
     const fileEntry = item => el('li', {}, el('div', { className: 'row' }, link(item.path, item.name, iconFor(extension(item.name)), false)));
     return el('ul', {}, ...folders.map(folderEntry), ...files.map(fileEntry));
@@ -665,6 +760,7 @@ export function startApp(client, root) {
   // Unten in der linken Leiste: was ausgewählt ist, mit den Aktionen dazu.
   const selectionBar = () => (selected.size ? [el('div', { className: 'chosen' },
     el('strong', { textContent: `${selected.size} ausgewählt` }),
+    button('download', 'Herunterladen', { 'data-key': 'chosen download', disabled: busy, onclick: () => downloadAll([...selected]) }),
     button('move', 'Verschieben', { 'data-key': 'chosen move', disabled: busy, onclick: () => move([...selected]) }),
     button('remove', 'Löschen', { 'data-key': 'chosen remove', disabled: busy, onclick: () => remove([...selected]) }),
     button('split', 'Daneben öffnen', { 'data-key': 'chosen split', title: 'In einer neuen Ansicht rechts öffnen. Tipp: Tabs und Dateien lassen sich auch an jeden Rand einer Ansicht ziehen.', onclick: () => openIn(focus, 'right', [...selected]) }),
@@ -682,23 +778,32 @@ export function startApp(client, root) {
     const name = el('span', { textContent: item.name });
     if (showPath) name.append(el('small', { textContent: pretty(parentOf(item.path)).replaceAll('/', ' › ') }));
     return el('li', { className: selected.has(item.path) ? 'selected' : '' }, checkbox(item.path, item.name),
-      el('button', { type: 'button', 'data-key': item.path, ...entry(item.path, false) },
-        icon(iconFor(extension(item.name))), name, el('span', { className: 'size', textContent: formatSize(realSize(item)) })));
+      el('button', { type: 'button', title: item.name, 'data-key': item.path, ...entry(item.path, false) },
+        icon(iconFor(extension(item.name))), name, el('span', { className: 'date', textContent: formatDate(dates.get(item.path)) }), el('span', { className: 'size', textContent: formatSize(realSize(item)) })));
   }
 
-  const showFiles = files => [files.length ? el('ul', { className: 'files' }, ...files.map(f => fileRow(f, true))) : note('Nichts gefunden.')];
+  const showFiles = files => (files.length ? [columns(), el('ul', { className: 'files' }, ...sorted(files).map(f => fileRow(f, true)))]
+    : [note(period && [...dates.values()].includes(null) ? 'Änderungsdatum wird geladen …' : 'Nichts gefunden.')]);
 
   function showFolder(folder) {
     const { folders, files } = listFolder(items, folder);
-    const card = name => {
+    if (sort.by === 'name' && sort.down) folders.reverse();
+    const row = name => {
       const target = join(folder, name);
       return el('li', { className: selected.has(target) ? 'selected' : '' }, checkbox(target, label(target)),
-        el('button', { type: 'button', 'data-key': target, ...entry(target, true) },
-          icon(target === ADMIN ? 'lock' : 'folder'), el('span', {}, label(target), el('small', { textContent: contents(listFolder(items, target)) }))));
+        el('button', { type: 'button', title: label(target), 'data-key': target, ...entry(target, true) },
+          icon(target === ADMIN ? 'lock' : 'folder'), el('span', { textContent: label(target) }), el('span', { className: 'size', textContent: contents(listFolder(items, target)) })));
     };
     const parts = [];
-    if (folders.length) parts.push(el('ul', { className: 'cards' }, ...folders.map(card)));
-    if (files.length) parts.push(el('ul', { className: 'files' }, ...files.map(f => fileRow(f, false))));
+    // Sehr viele Ordner würden die Dateien weit nach unten schieben.
+    const hide = files.length && folders.length > FEW_FOLDERS && !unfolded.has(folder);
+    if (folders.length || files.length) parts.push(columns());
+    if (folders.length) parts.push(el('ul', { className: 'files' }, ...(hide ? folders.slice(0, FEW_FOLDERS) : folders).map(row)));
+    if (hide) parts.push(button('expand', `Alle ${folders.length} Ordner zeigen`, { className: 'more', 'data-key': 'more', onclick: () => {
+      unfolded.add(folder);
+      render();
+    } }));
+    if (files.length) parts.push(el('ul', { className: 'files' }, ...sorted(files).map(f => fileRow(f, false))));
     if (!parts.length) parts.push(note(folder
       ? 'Dieser Ordner ist leer. Zieh Dateien hierher oder klick auf „Hochladen“.'
       : 'Noch nichts da. Leg zuerst einen Ordner an, zum Beispiel „SE“.'));
@@ -762,13 +867,15 @@ export function startApp(client, root) {
       mine.node = ext === 'md' ? el('article', {}, ...parseMarkdown(text).map(fromMarkdown)) : el('pre', { tabIndex: 0, textContent: text });
     } else if (OFFICE[kind]) {
       const [parse, className, missing, apps] = OFFICE[kind];
-      const { nodes, urls } = await parse(new Uint8Array(await blob.arrayBuffer()));
+      const { nodes, urls, paged } = await parse(new Uint8Array(await blob.arrayBuffer()));
       mine.urls = urls;
+      const view = el('div', { className }, ...nodes.map(fromMarkdown));
+      if (kind === 'docx' && !paged) await paginate(view);
       mine.node = el('div', {},
         el('div', { className: 'doc-hint' },
           el('p', { textContent: `Vereinfachte Ansicht: ${missing} fehlen. Für das Original herunterladen und in ${apps} öffnen.` }),
           button('download', 'Herunterladen', { onclick: () => download(item) })),
-        el('div', { className }, ...nodes.map(fromMarkdown)));
+        view);
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
       // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.
@@ -779,13 +886,40 @@ export function startApp(client, root) {
     mine.blob = blob;
   }
 
+  // Google Docs und LibreOffice speichern keine Seitenumbrüche. Dann wird gemessen, was auf ein A4-Blatt passt.
+  // shortcut: eine einzelne lange Liste oder Tabelle wird nicht zerteilt, ihr Blatt wird einfach länger.
+  async function paginate(view) {
+    const holder = el('div', { className: 'measure' }, view);
+    root.append(holder);
+    await Promise.all([...view.querySelectorAll('img')].map(img => img.decode().catch(() => {})));
+    for (const sheet of [...view.children]) {
+      const style = getComputedStyle(sheet);
+      const room = sheet.offsetWidth * 297 / 210 - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      const pages = [[]];
+      let top = null;
+      for (const block of [...sheet.children]) {
+        const box = block.getBoundingClientRect();
+        top ??= box.top;
+        if (pages.at(-1).length && box.bottom - top > room) {
+          pages.push([]);
+          top = box.top;
+        }
+        pages.at(-1).push(block);
+      }
+      sheet.replaceWith(...pages.map(page => el('section', { className: 'a4' }, ...page)));
+    }
+    view.remove();
+    holder.remove();
+  }
+
   // --- Rechte Spalte ---
 
-  function renderSide(item, target, types, below) {
+  function renderSide(item, target, found, below, query, folder) {
     const section = (name, className, ...children) => el('section', { className }, el('h2', { textContent: name }), ...children);
     const action = (name, label, onclick) => button(name, label, { 'data-key': name, disabled: busy, onclick });
     const sections = [];
     if (selected.size) sections.push(section(`${selected.size} ausgewählt`, 'actions',
+      action('download', 'Herunterladen', () => downloadAll([...selected])),
       action('move', 'Verschieben', () => move([...selected])),
       action('remove', 'Löschen', () => remove([...selected])),
       action('split', 'Daneben öffnen', () => openIn(focus, 'right', [...selected])),
@@ -793,11 +927,12 @@ export function startApp(client, root) {
         selected.clear();
         render();
       })));
-    if (target === ADMIN) sections.push(section('Admin-Bereich', 'actions',
+    // Solange etwas ausgewählt ist, gelten die Aktionen nur dafür. Zwei Löschen-Knöpfe untereinander sind leicht zu verwechseln.
+    else if (target === ADMIN) sections.push(section('Admin-Bereich', 'actions',
       el('p', { textContent: 'Alles hier ist mit dem Admin-Passwort verschlüsselt.' }),
       action('lock', 'Passwort ändern', changePassword)));
-    else if (target) sections.push(section(item ? 'Datei' : 'Ordner', 'actions',
-      ...(item ? [el('p', { textContent: `${typeLabel(extension(item.name))}, ${formatSize(realSize(item))}` }), action('download', 'Herunterladen', () => download(item))] : []),
+    else if (target) sections.push(section(`${item ? 'Datei' : 'Ordner'} „${label(target)}“`, 'actions',
+      ...(item ? [el('p', { textContent: `${typeLabel(extension(item.name))}, ${formatSize(realSize(item))}` }), action('download', 'Herunterladen', () => download(item))] : [action('download', 'Als ZIP herunterladen', () => downloadAll([target]))]),
       action('rename', 'Umbenennen', () => rename(target)),
       action('move', 'Verschieben', () => move([target])),
       action('remove', 'Löschen', () => remove([target])),
@@ -805,24 +940,26 @@ export function startApp(client, root) {
     if (!item && focus.content.querySelector('.pick')) sections.push(section('Auswahl', 'actions',
       el('p', { textContent: 'Auch mit Strg-Klick und Umschalt-Klick.' }),
       action('check', 'Alle auswählen', () => {
+        // Erst alle Ordner zeigen: Nichts auswählen, was man nicht sieht.
+        unfolded.add(target);
+        render();
         focus.content.querySelectorAll('[data-path]').forEach(n => selected.add(n.getAttribute('data-path')));
         render();
       })));
 
     const view = views.get(current().id);
-    const headings = item && view?.node.matches('article') ? [...view.node.querySelectorAll('h2, h3')] : [];
+    const headings = item && (view?.node.matches('article') || view?.node.querySelector('.paper')) ? [...view.node.querySelectorAll('h2, h3')] : [];
     if (headings.length > 1) sections.push(section('Auf dieser Seite', 'outline', ...headings.map((h, i) =>
       el('button', { type: 'button', className: h.localName, 'data-key': 'heading ' + i, textContent: h.textContent, onclick: () => h.scrollIntoView() }))));
 
     const typeButton = ext => el('button', {
-      type: 'button', 'data-key': 'type ' + ext, 'aria-pressed': String(type === ext),
+      type: 'button', 'data-key': 'type ' + ext, 'aria-pressed': String(types.has(ext)),
       onclick: () => {
-        const next = type === ext ? null : ext;
         if (item) open(parentOf(item.path));
-        type = next;
+        if (!types.delete(ext)) types.add(ext);
         render();
       },
-    }, icon(iconFor(ext)), el('span', { textContent: typeLabel(ext) }), el('span', { className: 'size', textContent: types.get(ext).length }));
+    }, icon(iconFor(ext)), el('span', { textContent: typeLabel(ext) }), el('span', { className: 'size', textContent: found.get(ext).length }));
     const deepBox = el('label', { className: 'deep' }, el('input', {
       type: 'checkbox', checked: deep, 'data-key': 'deep',
       onchange: event => {
@@ -830,9 +967,24 @@ export function startApp(client, root) {
         render();
       },
     }), 'Mit Unterordnern');
-    if (types.size || below || deep) sections.push(section('Dateitypen', 'types',
+    const choice = (name, options, value, change) => el('label', { className: 'choice' }, name, el('select', {
+      'data-key': 'filter ' + name,
+      onchange: event => {
+        change(event.target.value);
+        selected.clear();
+        render();
+      },
+    }, ...options.map(([v, text]) => el('option', { value: v, textContent: text, selected: String(v) === String(value) }))));
+    if (query) sections.push(section('Suche eingrenzen', 'narrow',
+      choice('Wo', [...new Set(['', folder, ...listFolder(items, '').folders])].map(p => [p, p ? pretty(p).replaceAll('/', ' › ') : 'Überall']), searchIn, v => (searchIn = v)),
+      choice('Geändert', Object.entries(PERIODS), period, v => (period = Number(v)))));
+    if (found.size || below || deep) sections.push(section('Dateitypen', 'types',
       ...(below || deep ? [deepBox] : []),
-      ...(types.size ? [...types.keys()].sort().map(typeButton) : [el('p', { textContent: 'Keine Dateien direkt hier.' })])));
+      ...(found.size ? [...found.keys()].sort().map(typeButton) : [el('p', { textContent: 'Keine Dateien direkt hier.' })]),
+      ...(types.size ? [action('close', 'Alle Typen zeigen', () => {
+        types.clear();
+        render();
+      })] : [])));
     swap(side, ...sections);
   }
 
@@ -841,9 +993,8 @@ export function startApp(client, root) {
     const stayInTree = tree.contains(document.activeElement) && !menuOpen();
     if (inNewTab) addTab(focus, target);
     else current().path = target;
-    type = null;
+    resetFilter();
     selected.clear();
-    searchBox.value = '';
     for (let p = fileAt(target) ? parentOf(target) : target; p; p = parentOf(p)) expanded.add(p);
     showMenu(false);
     if (!busy) say('');
@@ -871,6 +1022,7 @@ export function startApp(client, root) {
   // Nach einer Änderung kennt der Client den neuen Stand schon. Alles neu lesen nur beim Öffnen und bei F5.
   function refresh() {
     all = client.items();
+    dates = new Map();
     showItems();
   }
 
@@ -931,8 +1083,91 @@ export function startApp(client, root) {
     run(`„${item.name}“ wird geladen …`, async () => save(blob || await client.download(item), item.name), { reload: false });
   }
 
+  // Ein Ordner oder mehrere Einträge als eine ZIP-Datei.
+  function downloadAll(paths) {
+    const tops = paths.filter(p => !paths.some(o => p.startsWith(o + '/')));
+    if (tops.length === 1 && fileAt(tops[0])) return download(fileAt(tops[0]));
+    const names = [];
+    const files = tops.flatMap(top => {
+      // Gleichnamiges aus verschiedenen Ordnern bekommt eigene Namen.
+      const name = uniquePath(label(top), names);
+      names.push(name);
+      return items.filter(i => (i.path === top || i.path.startsWith(top + '/')) && i.name !== KEEP)
+        .map(item => ({ item, name: name + item.path.slice(top.length) }));
+    });
+    const total = files.reduce((sum, f) => sum + f.item.size, 0);
+    if (!files.length) return say('Da sind keine Dateien drin.', true);
+    if (files.length > ZIP_FILES || total > ZIP_SIZE)
+      return say(`Zu viel für eine ZIP: ${countFiles(files.length)}, ${formatSize(total)}. Es gehen höchstens ${ZIP_FILES} Dateien und 1 GB, bitte in kleineren Teilen.`, true);
+    run('ZIP wird gepackt …', async () => {
+      progress.value = 0;
+      progress.hidden = false;
+      let done = 0;
+      const waiting = [...files];
+      const work = async () => {
+        for (let file; (file = waiting.shift());) {
+          file.blob = loaded(file.item) ?? await client.download(file.item);
+          progress.value = ++done / files.length;
+          say(`ZIP wird gepackt … ${done} von ${countFiles(files.length)}`);
+        }
+      };
+      await Promise.all(Array.from({ length: 4 }, work));
+      save(await makeZip(files), (tops.length === 1 ? label(tops[0]) : 'Dateiablage') + '.zip');
+      return `ZIP mit ${countFiles(files.length)} ist fertig.`;
+    }, { reload: false });
+  }
+
+  // --- Verlauf ---
+
+  async function showHistory() {
+    let list;
+    await run('Verlauf wird geladen …', async () => {
+      list = await client.history();
+    }, { reload: false });
+    if (!list) return;
+    const dialog = el('dialog', { className: 'history', 'aria-label': 'Verlauf und Gelöschtes', onclose: () => dialog.remove() });
+    const names = (text, paths) => (paths.length ? [el('p', { textContent: text }), el('ul', {},
+      ...paths.slice(0, 50).map(p => el('li', { textContent: route(baseName(p) === KEEP ? parentOf(p) : p) + (baseName(p) === KEEP ? ' (Ordner)' : '') })),
+      ...(paths.length > 50 ? [el('li', { textContent: `und ${paths.length - 50} weitere` })] : []))] : []);
+    const restore = change => {
+      dialog.close();
+      run('Wird wiederhergestellt …', async () => {
+        const paths = await client.restore(change);
+        for (const p of paths) for (let f = parentOf(p); f; f = parentOf(f)) expanded.add(f);
+        const count = paths.filter(p => baseName(p) !== KEEP).length;
+        return count ? `${countFiles(count)} ${count === 1 ? 'ist' : 'sind'} wieder da.` : 'Der Ordner ist wieder da.';
+      });
+    };
+    const line = change => {
+      const box = el('div', {}, el('p', { textContent: 'Wird geladen …' }));
+      let asked = false;
+      return el('details', {
+        ontoggle: async event => {
+          if (!event.target.open || asked) return;
+          asked = true;
+          try {
+            const { added, removed, lost } = await client.changes(change);
+            box.replaceChildren(...names('Dazugekommen:', added), ...names('Hier nicht mehr da:', removed),
+              ...(added.length || removed.length ? [] : [el('p', { textContent: 'Hier gibt es nichts zu sehen. Dateien aus dem Admin-Bereich erscheinen nur im Admin-Modus.' })]),
+              ...(lost.length ? [button('history', 'Gelöschtes wiederherstellen', { className: 'primary', onclick: () => restore(change) })] : []));
+          } catch (error) {
+            asked = false;
+            box.replaceChildren(el('p', { textContent: error.message }));
+          }
+        },
+      }, el('summary', {}, el('time', { textContent: formatDate(change.time, true) }), el('span', { textContent: change.message, title: change.message })), box);
+    };
+    dialog.append(
+      el('h2', { textContent: 'Verlauf und Gelöschtes' }),
+      el('p', { textContent: 'Die letzten 100 Änderungen. Eine Zeile anklicken, um die Dateien zu sehen und Gelöschtes zurückzuholen. Wer es war, steht hier nicht, weil alle denselben Link benutzen.' }),
+      el('div', { className: 'changes' }, ...(list.length ? list.map(line) : [el('p', { textContent: 'Noch keine Änderungen.' })])),
+      el('div', { className: 'bar' }, el('button', { type: 'button', textContent: 'Schließen', onclick: () => dialog.close() })));
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
   // Fragt nach und liefert den Wert des Feldes (ohne Feld: true) oder null bei Abbruch.
-  function ask({ title, text, field, confirm, danger }) {
+  function ask({ title, list, text, field, confirm, danger }) {
     return new Promise(resolve => {
       // Nicht auf das close-Ereignis warten, es kann verspätet kommen.
       const finish = answer => {
@@ -942,6 +1177,7 @@ export function startApp(client, root) {
       };
       const form = el('form', {},
         el('h2', { textContent: title }),
+        ...(list ? [el('ul', { className: 'list' }, ...list.map(t => el('li', { textContent: t })))] : []),
         ...(text ? [el('p', { textContent: text })] : []),
         ...(field ? [field] : []),
         el('div', { className: 'bar' },
@@ -1060,9 +1296,11 @@ export function startApp(client, root) {
       return x.length - y.length;
     };
     const box = el('div', { className: 'picker', role: 'listbox', 'aria-label': 'Zielordner' });
+    const to = el('strong', { textContent: 'bitte unten wählen' });
     const choose = (node, value) => {
       for (const n of box.children) n.setAttribute('aria-selected', String(n === node));
       box.value = value;
+      to.textContent = route(value);
     };
     const option = (value, name, depth) => {
       const node = el('button', {
@@ -1080,7 +1318,11 @@ export function startApp(client, root) {
     for (const f of allFolders(items).filter(f => !blocked(f)).sort(byLevel)) box.append(option(f, label(f), f.split('/').length - (withRoot ? 0 : 1)));
     if (![...box.children].some(n => !n.disabled)) return say('Es gibt keinen anderen Ordner als Ziel.', true);
     const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
-    const target = await ask({ title: `${what} verschieben nach`, text: 'Ordner anklicken, dann „Verschieben“. Doppelklick geht auch.', field: box, confirm: 'Verschieben' });
+    const field = el('div', { className: 'route' },
+      el('p', { textContent: 'Von' }), el('ul', {}, ...atMost(paths.map(route), 5).map(t => el('li', { textContent: t }))),
+      el('p', { textContent: 'Nach' }), to, box);
+    Object.defineProperty(field, 'value', { get: () => box.value });
+    const target = await ask({ title: `${what} verschieben`, field, confirm: 'Verschieben' });
     if (target !== null) moveItems(paths, target);
   }
 
@@ -1088,9 +1330,10 @@ export function startApp(client, root) {
     const inside = items.filter(i => paths.some(p => i.path.startsWith(p + '/')) && i.name !== KEEP).length;
     const files = paths.filter(p => fileAt(p)).length + inside;
     const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
-    const text = paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird für alle gelöscht.' : `Das wird für alle gelöscht (${countFiles(files)}).`;
+    const list = atMost(paths.map(p => `${fileAt(p) ? 'Datei' : 'Ordner'}: ${route(p)}`), 8);
+    const text = `${paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird' : `Das wird mit allem darin (${countFiles(files)})`} für alle gelöscht. Über „Verlauf und Gelöschtes“ oben rechts lässt es sich zurückholen.`;
     // Tabs mit Gelöschtem zeigen danach von selbst den nächsten Ordner darüber.
-    if (await ask({ title: `${what} löschen?`, text, confirm: 'Löschen', danger: true })) run('Wird gelöscht …', async () => {
+    if (await ask({ title: `${what} löschen?`, list, text, confirm: 'Löschen', danger: true })) run('Wird gelöscht …', async () => {
       await client.remove(paths);
       selected.clear();
     }, { done: 'Gelöscht.' });
@@ -1099,7 +1342,9 @@ export function startApp(client, root) {
   // --- Ereignisse ---
 
   searchBox.oninput = () => {
-    type = null;
+    // Beim Weitertippen bleiben die Filter, beim Anfangen und Leeren nicht.
+    const query = Boolean(searchBox.value.trim());
+    if (query !== searching) resetFilter(query);
     showMenu(false);
     render();
   };

@@ -6,6 +6,7 @@ export function fakeGitHub(repos) {
   const failures = [];
   const log = [];
   let counter = 0;
+  let minute = 0;
   let hook = null;
 
   const put = value => {
@@ -14,7 +15,18 @@ export function fakeGitHub(repos) {
     return sha;
   };
   const bytes = c => (typeof c === 'string' ? new TextEncoder().encode(c) : c);
-  const commitTree = (tree, parents) => put({ tree: put(tree), parents });
+  // Jede Änderung eine Minute nach der vorigen.
+  const commit = value => put({ date: new Date(Date.UTC(2026, 0, 1, 0, ++minute)).toISOString(), ...value });
+  const commitTree = (tree, parents, message = 'Start') => commit({ tree: put(tree), parents, message });
+  const commitsOf = repo => {
+    const list = [];
+    for (let sha = repo.head; sha; sha = objects.get(sha).parents[0]) list.push({ sha, ...objects.get(sha) });
+    return list;
+  };
+  const lastChange = (repo, path) => commitsOf(repo).find(c => {
+    const parent = c.parents[0] && objects.get(objects.get(c.parents[0]).tree);
+    return objects.get(c.tree).get(path) !== parent?.get(path);
+  });
 
   for (const [name, files] of Object.entries(repos)) {
     const repo = { head: null, size: 0 };
@@ -36,6 +48,14 @@ export function fakeGitHub(repos) {
       const all = [...state].map(([name, r]) => ({ name, full_name: 'demo/' + name, size: r.size, default_branch: 'main' }));
       return reply(200, all.slice((page - 1) * size, page * size));
     }
+    if (path === '/graphql') {
+      const { name, owner, ...paths } = body.variables;
+      const target = Object.fromEntries(Object.entries(paths).map(([key, p]) => {
+        const last = lastChange(state.get(name), p);
+        return ['f' + key.slice(1), { nodes: last ? [{ committedDate: last.date }] : [] }];
+      }));
+      return reply(200, { data: { repository: { defaultBranchRef: { target } } } });
+    }
     const [, name, rest] = path.match(/^\/repos\/demo\/([^/]+)\/(.+)$/) ?? [];
     const repo = state.get(name);
     if (!repo) return reply(404, { message: 'Not Found' });
@@ -49,7 +69,7 @@ export function fakeGitHub(repos) {
       const tree = new Map(repo.head ? objects.get(objects.get(repo.head).tree) : []);
       if (tree.has(file)) return reply(422, { message: 'sha required' });
       tree.set(file, put(Uint8Array.from(atob(body.content), c => c.charCodeAt(0))));
-      repo.head = commitTree(tree, repo.head ? [repo.head] : []);
+      repo.head = commitTree(tree, repo.head ? [repo.head] : [], body.message);
       return reply(201, { commit: { sha: repo.head, tree: { sha: objects.get(repo.head).tree } } });
     }
     if (!repo.head) return reply(409, { message: 'Git Repository is empty.' });
@@ -64,7 +84,8 @@ export function fakeGitHub(repos) {
       }
       return reply(201, { sha: put(tree) });
     }
-    if (method === 'POST' && rest === 'git/commits') return reply(201, { sha: put({ tree: body.tree, parents: body.parents }) });
+    if (method === 'POST' && rest === 'git/commits') return reply(201, { sha: commit(body) });
+    if (rest === 'commits') return reply(200, commitsOf(repo).map(c => ({ sha: c.sha, parents: c.parents.map(sha => ({ sha })), commit: { message: c.message, committer: { date: c.date } } })));
     if (method === 'PATCH' && rest === 'git/refs/heads/main') {
       const run = hook;
       hook = null;
@@ -77,7 +98,8 @@ export function fakeGitHub(repos) {
     if (kind === 'ref/heads' && id === 'main') return reply(200, { object: { sha: repo.head } });
     if (kind === 'commits') return reply(200, { tree: { sha: objects.get(id).tree } });
     if (kind === 'trees') {
-      const tree = objects.get(id === 'main' ? objects.get(repo.head).tree : id);
+      const found = objects.get(id === 'main' ? repo.head : id);
+      const tree = found instanceof Map ? found : objects.get(found.tree);
       return reply(200, {
         truncated: Boolean(repo.truncated),
         tree: [...tree].map(([p, sha]) => ({ path: p, type: 'blob', mode: '100644', sha, size: objects.get(sha).length })),
