@@ -347,7 +347,13 @@ export function startApp(client, root) {
   function openIn(group, zone, paths) {
     const target = zone === 'center' ? group : splitAt(group, zone);
     if (!target) return;
-    for (const p of paths) addTab(target, p);
+    for (const p of paths) {
+      // Schon in dieser Ansicht offen: den Tab zeigen statt einen zweiten anlegen.
+      const tab = target.tabs.find(t => t.path === p);
+      if (tab) target.active = tab.id;
+      else addTab(target, p);
+    }
+    focus = target;
     selected.clear();
     render();
   }
@@ -896,7 +902,7 @@ export function startApp(client, root) {
     } else {
       mine.url = URL.createObjectURL(new Blob([blob], { type: MIME[ext] }));
       // PDF und Video stecken in einem Rahmen, den man unten länger ziehen kann; die Breite folgt der Ansicht.
-      mine.node = kind === 'image' ? el('img', { src: mine.url, alt: item.name })
+      mine.node = kind === 'image' ? el('img', { src: mine.url, alt: item.name, onpointerdown: event => dragFrom(event, { paths: [item.path] }) })
         : kind === 'audio' ? el('audio', { src: mine.url, controls: true })
         : el('div', { className: 'frame' }, kind === 'pdf' ? el('iframe', { src: mine.url, title: item.name }) : el('video', { src: mine.url, controls: true }));
     }
@@ -1489,6 +1495,8 @@ export function startApp(client, root) {
     showMenu(false);
     menuButton.focus();
   });
+  // Nur Dateien vom Rechner werden hochgeladen. Ein Bild aus der Seite gibt der Browser beim Ziehen auch als Datei aus, es käme doppelt an.
+  addEventListener('dragstart', event => event.preventDefault());
   addEventListener('dragover', event => {
     if (!event.dataTransfer.types.includes('Files')) return;
     event.preventDefault();
