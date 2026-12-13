@@ -1,7 +1,7 @@
 // Liest und schreibt Dateien über die GitHub-API, direkt aus dem Browser.
 import {
   ADMIN, KEEP, KEY_FILE, MB, PARTS, PART_SIZE, REPO_LIMIT,
-  baseName, isAdmin, cleanName, isTaken, join, makeBatches, takenPaths, toItems, uniquePath,
+  baseName, isAdmin, cleanName, isTaken, isWithin, join, linkPath, linkTarget, makeBatches, parentOf, takenPaths, toItems, uniquePath,
 } from './tree.js';
 import { makeZip } from './zip.js';
 
@@ -323,6 +323,20 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
       setBlobs(repo, await readTree(repo, tree));
     },
 
+    // Zeigt den Ordner target zusätzlich in parent an, ohne ihn zu kopieren. Beide Pfade sind echte, keine verknüpften.
+    async linkFolder(target, parent, name) {
+      const folder = join(parent, cleanName(name));
+      if (isAdmin(target) || isAdmin(folder)) throw new Error('Im Admin-Bereich gibt es keine Verknüpfungen.');
+      if (isWithin(folder, target)) throw new Error('Ein Ordner kann nicht in sich selbst angezeigt werden.');
+      const repos = await cached();
+      if (!repos.some(r => r.blobs.some(b => b.path.startsWith(target + '/')))) throw gone(target);
+      if (isTaken(folder, takenPaths(allItems()))) throw new Error(`„${baseName(folder)}“ gibt es hier schon.`);
+      const repo = pickRepo(repos, 0);
+      const { commit: { tree: { sha } } } = await api('PUT', `/repos/${repo.full_name}/contents/${linkPath(folder, target).split('/').map(encodeURIComponent).join('/')}`,
+        { message: `Verknüpfung: ${folder} → ${target}`, content: '' });
+      setBlobs(repo, await readTree(repo, sha));
+    },
+
     // from: ein Pfad (mit neuem Namen) oder mehrere Pfade (behalten ihren Namen). Pro Repo ein Commit.
     async move(from, parent, name) {
       const many = Array.isArray(from);
@@ -341,7 +355,19 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
         if (!repos.some(r => r.blobs.some(m.mine))) throw gone(m.from);
       }
       const mine = b => moves.some(m => m.mine(b));
-      const affected = repos.filter(r => r.blobs.some(mine));
+      // Verknüpfungen auf etwas Verschobenes zeigen danach auf den neuen Ort, auch wenn sie in einem anderen Repo liegen.
+      // Heißt die Verknüpfung wie das Original, übernimmt sie auch dessen neuen Namen, außer der ist dort schon vergeben.
+      const before = takenPaths(allItems());
+      const follow = path => {
+        const old = linkTarget(path);
+        const m = old !== null && moves.find(m => isWithin(old, m.from));
+        if (!m) return path;
+        const folder = parentOf(path);
+        const renamed = join(parentOf(folder), baseName(m.target));
+        const same = old === m.from && baseName(folder) === baseName(old) && (!isTaken(renamed, before) || isTaken(renamed, [folder]));
+        return linkPath(same ? renamed : folder, m.target + old.slice(m.from.length));
+      };
+      const affected = [...repos.filter(r => r.blobs.some(mine)), ...repos.filter(r => !r.blobs.some(mine) && r.blobs.some(b => follow(b.path) !== b.path))];
       // Vorab geprüft und fest: Bei mehreren Repos ist das Ziel nach dem ersten Commit schon da.
       const others = new Map(affected.map(r => [r, otherItems(repos, r).filter(i => !mine(i))]));
       for (const repo of affected) {
@@ -353,8 +379,9 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
             if (!isFile && isTaken(target, taken)) throw new Error(`„${baseName(target)}“ gibt es schon.`);
             const path = uniquePath(target, taken);
             taken.push(path);
-            return found.flatMap(b => [{ path: path + b.path.slice(from.length), sha: b.sha }, { path: b.path, sha: null }]);
+            return found.flatMap(b => [{ path: follow(path + b.path.slice(from.length)), sha: b.sha }, { path: b.path, sha: null }]);
           });
+          for (const b of blobs) if (!mine(b) && follow(b.path) !== b.path) changes.push({ path: follow(b.path), sha: b.sha }, { path: b.path, sha: null });
           if (!changes.length) throw gone(moves[0].from);
           return changes;
         });
@@ -402,7 +429,7 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
         const taken = takenPaths(now);
         paths.length = 0;
         const changes = toItems(entry.repo.full_name, lost).flatMap(item => {
-          if (item.name === KEEP && isTaken(item.path, taken)) return [];
+          if ((item.name === KEEP || linkTarget(item.path) !== null) && isTaken(item.path, taken)) return [];
           const parent = now.find(i => item.path.startsWith(i.path + '/'));
           if (parent) throw new Error(`„${parent.name}“ ist inzwischen eine Datei. Bitte zuerst umbenennen.`);
           const path = uniquePath(item.path, taken);
@@ -419,13 +446,14 @@ export function createClient({ token, fetch = (...args) => globalThis.fetch(...a
     // path: ein Pfad oder mehrere. Vorher eine Kopie ins Archiv, dann pro Repo ein Commit. Liefert, ob es ein Archiv gab.
     async remove(path, onProgress = () => {}) {
       const list = [path].flat();
-      const mine = b => list.some(p => belongsTo(p)(b));
+      // Verknüpfungen auf Gelöschtes verschwinden mit.
+      const mine = b => list.some(p => belongsTo(p)(b) || isWithin(linkTarget(b.path) ?? '', p));
       const repos = await cached();
       const missing = list.find(p => !repos.some(r => r.blobs.some(belongsTo(p))));
       if (missing !== undefined) throw gone(missing);
       // Frisch lesen: Was andere inzwischen hineingelegt haben, gehört auch ins Archiv.
       if (archive) for (const repo of repos.filter(r => r.blobs.some(mine))) setBlobs(repo, await readTree(repo, repo.default_branch));
-      const doomed = allItems().filter(i => i.name !== KEEP && i.blobs.some(mine));
+      const doomed = allItems().filter(i => i.name !== KEEP && linkTarget(i.path) === null && i.blobs.some(mine));
       if (archive && doomed.length) await copyToArchive(doomed, list.length === 1 ? baseName(list[0]) : 'Auswahl', onProgress);
       for (const repo of repos.filter(r => r.blobs.some(mine))) {
         await commit(repo, describe('Löschen', list), blobs => {

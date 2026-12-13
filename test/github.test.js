@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomFillSync } from 'node:crypto';
 import { createClient } from '../js/github.js';
-import { MB, REPO_LIMIT } from '../js/tree.js';
+import { MB, REPO_LIMIT, readLinks } from '../js/tree.js';
 import { createKeyFile } from '../js/lock.js';
 import { unzip } from '../js/docx.js';
 import { fakeGitHub } from './fake-github.js';
@@ -366,4 +366,34 @@ test('Klappt die Kopie nicht, wird nichts gelöscht', async () => {
   gh.failNext('archiv/git/blobs', 500);
   await assert.rejects(client.remove('SE/a.txt'), /500/);
   assert.deepEqual(await paths(client), ['SE/a.txt']);
+});
+
+test('Verknüpfung folgt dem Original beim Umbenennen und verschwindet mit ihm, über Repos hinweg', async () => {
+  const { client } = setup({ 'data-1': { 'AIB/x.txt': 'x' }, 'data-2': { 'SEB/CN/a.txt': 'a', 'SEB/CN/Ü/b.txt': 'b' } });
+  await client.load();
+  await client.linkFolder('SEB/CN', 'AIB', 'CN');
+  const target = (name = 'CN') => readLinks(client.items()).get('AIB/' + name);
+  assert.equal(target(), 'SEB/CN');
+  await assert.rejects(client.linkFolder('SEB/CN', 'AIB', 'cn'), /gibt es hier schon/);
+  await assert.rejects(client.linkFolder('SEB', 'SEB/CN', 'SEB'), /in sich selbst/);
+  await client.move('SEB/CN', 'SEB', 'Netze [SPO4]');
+  assert.equal(target('Netze [SPO4]'), 'SEB/Netze [SPO4]');
+  // Ein eigener Name der Verknüpfung bleibt.
+  await client.move('AIB/Netze [SPO4]', 'AIB', 'CN');
+  await client.move('SEB/Netze [SPO4]', 'SEB', 'Netze');
+  assert.equal(target(), 'SEB/Netze');
+  await client.move(['SEB'], 'Archiviert');
+  assert.equal(target(), 'Archiviert/SEB/Netze');
+  await client.remove('Archiviert/SEB/Netze');
+  assert.equal(target(), undefined);
+  assert.deepEqual(await paths(client), ['AIB/x.txt']);
+});
+
+test('Verknüpfung löschen lässt das Original stehen', async () => {
+  const { gh, client } = setup({ 'data-1': { 'SEB/CN/a.txt': 'a' }, archiv: {} });
+  await client.load();
+  await client.linkFolder('SEB/CN', 'AIB', 'CN');
+  await client.remove('AIB/CN');
+  assert.deepEqual(await paths(client), ['SEB/CN/a.txt']);
+  assert.deepEqual(archived(gh).paths, []);
 });

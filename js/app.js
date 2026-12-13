@@ -1,7 +1,7 @@
 // Oberfläche: links der Ordnerbaum, in der Mitte Tabs (auch nebeneinander), rechts Aktionen und Dateitypen.
 // Dateinamen und Inhalte kommen nur als Text in die Seite, nie als HTML:
 // fremdes HTML könnte sonst den Schlüssel aus dem Link auslesen.
-import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, allTags, baseName, cleanName, extension, isAdmin, join, listFolder, parentOf, parseTags, plainName, previewKind, sameFolders, search, searchFolders, tagsOf, uniquePath, withTags } from './tree.js';
+import { ADMIN, AUDIOS, IMAGES, KEEP, KEY_FILE, MB, VIDEOS, allFolders, allTags, baseName, cleanName, expandLinks, extension, isAdmin, isWithin, join, linkTarget, listFolder, parentOf, parseTags, plainName, previewKind, readLinks, realEntry, realFolder, sameFolders, search, searchFolders, tagsOf, uniquePath, withTags } from './tree.js';
 import { parseMarkdown } from './markdown.js';
 import { parseDocx } from './docx.js';
 import { parsePptx, parseXlsx } from './office.js';
@@ -10,6 +10,7 @@ import { makeZip } from './zip.js';
 
 const ICONS = {
   folder: 'M3 6h6l2 2h10v11H3z',
+  linked: 'M3 6h6l2 2h10v11H3zM9 16l5-5M10.5 11H14v3.5',
   file: 'M6 3h8l4 4v14H6zM14 3v4h4',
   pdf: 'M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6',
   word: 'M6 3h8l4 4v14H6zM14 3v4h4M8.5 11l1.5 6 2-4.5 2 4.5 1.5-6',
@@ -139,6 +140,7 @@ function dragHandle(node, onMove) {
 export function startApp(client, root) {
   let all = null; // alles von GitHub
   let items = null; // davon sichtbar: ohne Passwort nichts aus dem Admin-Bereich
+  let links = new Map(); // verknüpfte Ordner → Original
   let lock = null; // offener Admin-Bereich
   let keySha = null; // Stand der Schlüsseldatei beim Öffnen
   let path = ''; // was im gewählten Tab offen ist: Ordner oder Datei
@@ -238,6 +240,15 @@ export function startApp(client, root) {
   const activeTab = group => group.tabs.find(t => t.id === group.active);
   const current = () => activeTab(focus);
   const fileAt = p => items?.find(i => i.path === p);
+  // Verknüpfte Ordner sehen aus wie echte. Geändert wird immer das Original, nur der Ordner selbst ist die Verknüpfung.
+  const inside = p => realFolder(links, p);
+  const self = p => realEntry(links, p);
+  const originalOf = p => links.get(self(p));
+  const shownIn = p => [...links].filter(([, target]) => target === self(p)).map(([l]) => l);
+  // Nur die obersten: Sonst würde „Verknüpfung samt Inhalt ausgewählt“ den Inhalt des Originals treffen.
+  const topmost = paths => paths.filter(p => !paths.some(o => p.startsWith(o + '/')));
+  const ownPaths = paths => [...new Set(topmost(paths).map(self))];
+  const folderIcon = p => (p === ADMIN ? 'lock' : p && originalOf(p) ? 'linked' : 'folder');
   const exists = p => !p || items.some(i => i.path === p || i.path.startsWith(p + '/'));
 
   function addTab(group, target) {
@@ -491,8 +502,8 @@ export function startApp(client, root) {
     if (folder) {
       const to = folder.getAttribute('data-drop');
       const place = to ? `„${label(to)}“` : 'Alle Bereiche';
-      const no = what.paths.every(p => parentOf(p) === to) ? `liegt schon in ${place}`
-        : what.paths.some(p => to === p || to.startsWith(p + '/') || isAdmin(to) !== isAdmin(p) || (!to && fileAt(p))) ? 'geht hier nicht hin' : '';
+      const no = what.paths.every(p => inside(parentOf(p)) === inside(to)) ? `liegt schon in ${place}`
+        : what.paths.some(p => isWithin(to, p) || isWithin(inside(to), self(p)) || isAdmin(to) !== isAdmin(p) || (!to && fileAt(p))) ? 'geht hier nicht hin' : '';
       ghost.textContent = `${name} ${no || `nach ${place} verschieben`}`;
       if (no) return;
       aim = { folder: to };
@@ -700,7 +711,7 @@ export function startApp(client, root) {
           onpointerdown: event => dragFrom(event, { tab, group, name }),
           onmousedown: event => event.button === 1 && event.preventDefault(),
           onauxclick: event => event.button === 1 && closeTab(group, tab.id),
-        }, icon(file ? iconFor(extension(file.name)) : tab.path === ADMIN ? 'lock' : 'folder'), el('span', { textContent: name })),
+        }, icon(file ? iconFor(extension(file.name)) : folderIcon(tab.path)), el('span', { textContent: name })),
         iconButton('close', `Tab „${name}“ schließen`, { className: 'tab-close', 'data-key': 'close ' + tab.id, onclick: () => closeTab(group, tab.id) }));
     });
     swap(group.bar, ...tabs,
@@ -755,7 +766,7 @@ export function startApp(client, root) {
           fillTree();
         },
       }, icon('chevron'));
-      return el('li', { 'data-drop': target }, el('div', { className: 'row' }, toggle, link(target, label(target), target === ADMIN ? 'lock' : 'folder', true)), ...(isOpen ? [branch(target)] : []));
+      return el('li', { 'data-drop': target }, el('div', { className: 'row' }, toggle, link(target, label(target), folderIcon(target), true)), ...(isOpen ? [branch(target)] : []));
     };
     const fileEntry = item => el('li', {}, el('div', { className: 'row' }, link(item.path, item.name, iconFor(extension(item.name)), false)));
     return el('ul', {}, ...folders.map(folderEntry), ...files.map(fileEntry));
@@ -791,7 +802,7 @@ export function startApp(client, root) {
     if (showPath) name.append(el('small', { textContent: route(parentOf(target)) }));
     return el('li', { className: selected.has(target) ? 'selected' : '' }, checkbox(target, label(target)),
       el('button', { type: 'button', title: label(target), 'data-key': target, ...entry(target, true) },
-        icon(target === ADMIN ? 'lock' : 'folder'), name, ...tags, el('span', { className: 'size', textContent: contents(listFolder(items, target)) })));
+        icon(folderIcon(target)), name, ...tags, el('span', { className: 'size', textContent: contents(listFolder(items, target)) })));
   }
 
   const showFiles = (files, folders = []) => (files.length || folders.length ? [columns(), el('ul', { className: 'files' }, ...folders.map(f => folderRow(f, true)), ...sorted(files).map(f => fileRow(f, true)))]
@@ -938,10 +949,13 @@ export function startApp(client, root) {
       el('p', { textContent: 'Alles hier ist mit dem Admin-Passwort verschlüsselt.' }),
       action('lock', 'Passwort ändern', changePassword)));
     else if (target) sections.push(section(`${item ? 'Datei' : 'Ordner'} „${label(target)}“`, 'actions',
+      ...(!item && originalOf(target) ? [el('p', { textContent: 'Verknüpfung. Der Inhalt liegt hier und ist an beiden Stellen derselbe:' }), button('folder', route(originalOf(target)), { onclick: () => open(originalOf(target)) })] : []),
+      ...(!item && shownIn(target).length ? [el('p', { textContent: 'Wird auch hier angezeigt:' }), ...shownIn(target).map(l => button('linked', route(l), { onclick: () => open(l) }))] : []),
       ...(item ? [el('p', { textContent: `${typeLabel(extension(item.name))}, ${formatSize(realSize(item))}` }), action('download', 'Herunterladen', () => download(item))] : [action('download', 'Als ZIP herunterladen', () => downloadAll([target]))]),
       action('rename', 'Umbenennen', () => rename(target)),
       action('tag', 'Tags', () => editTags(target)),
       action('move', 'Verschieben', () => move([target])),
+      ...(item || isAdmin(target) ? [] : [action('linked', 'Auch anzeigen in …', () => showElsewhere(target))]),
       action('remove', 'Löschen', () => remove([target])),
       action('split', 'Daneben öffnen', () => openIn(focus, 'right', [target]))));
     if (!item && focus.content.querySelector('.pick')) sections.push(section('Auswahl', 'actions',
@@ -1036,7 +1050,9 @@ export function startApp(client, root) {
 
   function showItems() {
     const before = JSON.stringify(items);
-    items = all.filter(i => (lock ? i.path !== KEY_FILE : !i.path.startsWith(ADMIN)));
+    const visible = all.filter(i => (lock ? i.path !== KEY_FILE : !i.path.startsWith(ADMIN)));
+    links = readLinks(visible);
+    items = expandLinks(visible, links);
     if (JSON.stringify(items) !== before) render();
   }
 
@@ -1079,7 +1095,7 @@ export function startApp(client, root) {
     run(`Wird nach „${label(target)}“ hochgeladen …`, async () => {
       progress.value = 0;
       progress.hidden = false;
-      const paths = await client.upload(files, target, (done, total) => {
+      const paths = await client.upload(files, inside(target), (done, total) => {
         progress.value = total ? done / total : 1;
         say(`Wird nach „${label(target)}“ hochgeladen … ${formatSize(done)} von ${formatSize(total)}`);
       });
@@ -1106,7 +1122,7 @@ export function startApp(client, root) {
 
   // Ein Ordner oder mehrere Einträge als eine ZIP-Datei.
   function downloadAll(paths) {
-    const tops = paths.filter(p => !paths.some(o => p.startsWith(o + '/')));
+    const tops = topmost(paths);
     if (tops.length === 1 && fileAt(tops[0])) return download(fileAt(tops[0]));
     const names = [];
     const files = tops.flatMap(top => {
@@ -1148,14 +1164,15 @@ export function startApp(client, root) {
     if (!list) return;
     const dialog = el('dialog', { className: 'history', 'aria-label': 'Verlauf und Gelöschtes', onclose: () => dialog.remove() });
     const names = (text, paths) => (paths.length ? [el('p', { textContent: text }), el('ul', {},
-      ...paths.slice(0, 50).map(p => el('li', { textContent: route(baseName(p) === KEEP ? parentOf(p) : p) + (baseName(p) === KEEP ? ' (Ordner)' : '') })),
+      ...paths.slice(0, 50).map(p => el('li', { textContent: linkTarget(p) !== null ? `${route(parentOf(p))} (Verknüpfung zu ${route(linkTarget(p))})`
+        : baseName(p) === KEEP ? route(parentOf(p)) + ' (Ordner)' : route(p) })),
       ...(paths.length > 50 ? [el('li', { textContent: `und ${paths.length - 50} weitere` })] : []))] : []);
     const restore = change => {
       dialog.close();
       run('Wird wiederhergestellt …', async () => {
         const paths = await client.restore(change);
         for (const p of paths) for (let f = parentOf(p); f; f = parentOf(f)) expanded.add(f);
-        const count = paths.filter(p => baseName(p) !== KEEP).length;
+        const count = paths.filter(p => baseName(p) !== KEEP && linkTarget(p) === null).length;
         return count ? `${countFiles(count)} ${count === 1 ? 'ist' : 'sind'} wieder da.` : 'Der Ordner ist wieder da.';
       });
     };
@@ -1278,22 +1295,26 @@ export function startApp(client, root) {
     const parent = fileAt(before) ? parentOf(before) : before;
     // Schon beim Tippen zeigen, wo es den Ordner schon gibt. Kein Verbot: „Übungen“ darf es in jedem Fach geben.
     const hint = el('div', { className: 'hint', hidden: true, role: 'status' });
+    const close = action => () => {
+      hint.closest('dialog').close();
+      action();
+    };
     const input = el('input', { required: true, 'aria-label': 'Name des Ordners', oninput: () => {
-      const same = sameFolders(items, input.value);
+      // Nur Originale, und nichts, was schon hier liegt oder diesen Ordner enthält.
+      const same = sameFolders(items, input.value).filter(f => inside(f) === f && !isAdmin(f) && parentOf(f) !== inside(parent) && !isWithin(inside(parent), f));
       hint.hidden = !same.length;
       hint.replaceChildren(
-        el('p', { textContent: `„${plainName(input.value.trim())}“ gibt es schon. Gehört derselbe Inhalt zu mehreren Studiengängen, dann bitte nicht doppelt anlegen, sondern dort einen Tag ergänzen.` }),
-        ...same.slice(0, 5).map(f => button('folder', route(f), { title: 'Diesen Ordner öffnen', onclick: () => {
-          hint.closest('dialog').close();
-          open(f);
-        } })),
+        el('p', { textContent: `„${plainName(input.value.trim())}“ gibt es schon. Soll hier derselbe Inhalt stehen, dann bitte nicht doppelt anlegen, sondern den Ordner hier auch anzeigen.` }),
+        ...same.slice(0, 5).map(f => el('div', {},
+          button('folder', route(f), { title: 'Diesen Ordner öffnen', onclick: close(() => open(f)) }),
+          button('linked', 'Hier auch anzeigen', { className: 'primary', disabled: isAdmin(parent), onclick: close(() => linkTo(f, parent)) }))),
         ...(same.length > 5 ? [el('p', { textContent: `und ${same.length - 5} weitere` })] : []));
     } });
     const field = el('div', { className: 'route' }, input, hint);
     Object.defineProperty(field, 'value', { get: () => input.value });
     const name = await ask({ title: 'Neuer Ordner', field, confirm: 'Anlegen' });
     if (name !== null) run('Ordner wird angelegt …', async () => {
-      await client.createFolder(parent, name);
+      await client.createFolder(inside(parent), name);
       // Danach den neuen Ordner zeigen, wenn inzwischen niemand woanders hingegangen ist.
       if (tab.path !== before) return;
       tab.path = join(parent, cleanName(name));
@@ -1302,15 +1323,35 @@ export function startApp(client, root) {
     }, { done: 'Ordner ist angelegt.' });
   }
 
+  // Derselbe Ordner an einer zweiten Stelle: Dort entsteht nur ein Verweis, der Inhalt bleibt, wo er ist.
+  function linkTo(folder, parent) {
+    run('Ordner wird verknüpft …', async () => {
+      await client.linkFolder(inside(folder), inside(parent), baseName(folder));
+      for (let p = parent; p; p = parentOf(p)) expanded.add(p);
+    }, { done: `„${label(folder)}“ wird jetzt auch in „${parent ? label(parent) : 'Alle Bereiche'}“ angezeigt.` });
+  }
+
+  async function showElsewhere(path) {
+    const parent = await chooseFolder([path], {
+      title: `„${baseName(path)}“ auch anzeigen in`, confirm: 'Anzeigen', withRoot: true, names: ['Liegt in', 'Erscheint auch in'],
+      text: 'Der Ordner wird nicht kopiert. An beiden Stellen steht derselbe Inhalt, Änderungen gelten für beide.',
+      blocked: f => isAdmin(f) || isWithin(inside(f), inside(path)),
+    });
+    if (parent !== null) linkTo(path, parent);
+  }
+
   async function rename(path) {
     const name = await ask({ title: 'Umbenennen', field: el('input', { required: true, value: baseName(path), 'aria-label': 'Neuer Name' }), confirm: 'Umbenennen' });
     if (name !== null) run('Wird umbenannt …', async () => {
-      await client.move(path, parentOf(path), name);
+      await client.move(self(path), parentOf(self(path)), name);
       follow(path, join(parentOf(path), cleanName(name)));
     }, { done: 'Umbenannt.' });
   }
 
   async function editTags(path) {
+    // An einer gleichnamigen Verknüpfung sind die Tags des Originals gemeint, sie übernimmt den Namen dann von selbst.
+    const original = originalOf(path);
+    const at = original && baseName(original) === baseName(path) ? original : self(path);
     const known = allTags(items);
     const input = el('input', { value: tagsOf(baseName(path)).join(', '), placeholder: 'mit Komma trennen', 'aria-label': 'Tags', oninput: () => fill() });
     // Vorhandene Tags zum Anklicken, damit nicht „SPO4“ und „Spo-4“ nebeneinander entstehen.
@@ -1337,27 +1378,25 @@ export function startApp(client, root) {
     if (tags === null) return;
     const name = withTags(baseName(path), tags, isFile);
     if (name !== baseName(path)) run('Tags werden gespeichert …', async () => {
-      await client.move(path, parentOf(path), name);
+      await client.move(at, parentOf(at), name);
       follow(path, join(parentOf(path), cleanName(name)));
     }, { done: 'Tags sind gespeichert.' });
   }
 
   function moveItems(paths, target) {
-    if (paths.every(p => parentOf(p) === target)) return;
+    if (paths.every(p => inside(parentOf(p)) === inside(target))) return;
     if (!target && paths.some(p => fileAt(p))) return say('Dateien brauchen einen Ordner. Bitte einen Ordner als Ziel wählen.', true);
     const what = paths.length === 1 ? `„${label(paths[0])}“` : `${paths.length} Einträge`;
     run(`${what} wird nach „${target ? label(target) : 'Alle Bereiche'}“ verschoben …`, async () => {
-      await client.move(paths, target);
-      for (const p of paths) follow(p, join(target, baseName(p)));
+      await client.move(ownPaths(paths), inside(target));
+      for (const p of topmost(paths)) follow(p, join(target, baseName(p)));
       selected.clear();
     }, { done: 'Verschoben.' });
   }
 
   // Zielordner als eingerückte Liste statt Auswahlfeld: lange Namen brechen um, die Ebenen sind zu sehen.
-  async function move(paths) {
-    const blocked = f => paths.some(p => f === p || f.startsWith(p + '/') || isAdmin(f) !== isAdmin(p));
-    const here = f => paths.every(p => parentOf(p) === f);
-    const withRoot = paths.every(p => !fileAt(p) && parentOf(p) && !isAdmin(p));
+  async function chooseFolder(paths, { title, text, confirm, withRoot, names, blocked }) {
+    const here = f => paths.every(p => inside(parentOf(p)) === inside(f));
     const byLevel = (a, b) => {
       const [x, y] = [a.split('/'), b.split('/')];
       for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i].localeCompare(y[i], 'de', { numeric: true });
@@ -1378,38 +1417,52 @@ export function startApp(client, root) {
           choose(node, value);
           box.closest('form').requestSubmit();
         },
-      }, icon(value === ADMIN ? 'lock' : 'folder'), el('span', { textContent: name }), ...(here(value) ? [el('small', { textContent: 'liegt hier' })] : []));
+      }, icon(folderIcon(value)), el('span', { textContent: name }), ...(here(value) ? [el('small', { textContent: 'liegt hier' })] : []));
       node.style.setProperty('--depth', depth);
       return node;
     };
     if (withRoot) box.append(option('', 'Alle Bereiche', 0));
     for (const f of allFolders(items).filter(f => !blocked(f)).sort(byLevel)) box.append(option(f, label(f), f.split('/').length - (withRoot ? 0 : 1)));
-    if (![...box.children].some(n => !n.disabled)) return say('Es gibt keinen anderen Ordner als Ziel.', true);
-    const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
+    if (![...box.children].some(n => !n.disabled)) {
+      say('Es gibt keinen anderen Ordner als Ziel.', true);
+      return null;
+    }
     const field = el('div', { className: 'route' },
-      el('p', { textContent: 'Von' }), el('ul', {}, ...atMost(paths.map(route), 5).map(t => el('li', { textContent: t }))),
-      el('p', { textContent: 'Nach' }), to, box);
+      el('p', { textContent: names[0] }), el('ul', {}, ...atMost(paths.map(route), 5).map(t => el('li', { textContent: t }))),
+      el('p', { textContent: names[1] }), to, box);
     Object.defineProperty(field, 'value', { get: () => box.value });
-    const target = await ask({ title: `${what} verschieben`, field, confirm: 'Verschieben' });
+    return ask({ title, text, field, confirm });
+  }
+
+  async function move(paths) {
+    const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
+    const target = await chooseFolder(paths, {
+      title: `${what} verschieben`, confirm: 'Verschieben', names: ['Von', 'Nach'],
+      withRoot: paths.every(p => !fileAt(p) && parentOf(p) && !isAdmin(p)),
+      blocked: f => paths.some(p => isWithin(f, p) || isWithin(inside(f), self(p)) || isAdmin(f) !== isAdmin(p)),
+    });
     if (target !== null) moveItems(paths, target);
   }
 
   async function remove(paths) {
-    const inside = items.filter(i => paths.some(p => i.path.startsWith(p + '/')) && i.name !== KEEP).length;
-    const files = paths.filter(p => fileAt(p)).length + inside;
+    const own = ownPaths(paths);
+    const files = all.filter(i => i.name !== KEEP && linkTarget(i.path) === null && own.some(p => isWithin(i.path, p))).length;
+    const onlyLinks = own.every(p => links.has(p));
+    const others = [...links].filter(([l, t]) => own.some(p => isWithin(t, p)) && !own.some(p => isWithin(l, p))).map(([l]) => route(l));
     const what = paths.length === 1 ? `„${baseName(paths[0])}“` : `${paths.length} Einträge`;
-    const list = atMost(paths.map(p => `${fileAt(p) ? 'Datei' : 'Ordner'}: ${route(p)}`), 8);
-    const text = `${paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird' : `Das wird mit allem darin (${countFiles(files)})`} für alle gelöscht. Vorher kommt eine Kopie ins Archiv. Über „Verlauf und Gelöschtes“ oben rechts lässt es sich zurückholen.`;
+    const list = atMost(paths.map(p => `${fileAt(p) ? 'Datei' : originalOf(p) ? 'Verknüpfung' : 'Ordner'}: ${route(p)}`), 8);
+    const text = onlyLinks ? 'Nur die Anzeige an dieser Stelle verschwindet. Das Original und sein Inhalt bleiben.'
+      : `${others.length ? `Achtung, wird auch hier angezeigt und verschwindet dort mit: ${atMost(others, 5).join(', ')}. ` : ''}${paths.length === 1 && fileAt(paths[0]) ? 'Die Datei wird' : `Das wird mit allem darin (${countFiles(files)})`} für alle gelöscht. Vorher kommt eine Kopie ins Archiv. Über „Verlauf und Gelöschtes“ oben rechts lässt es sich zurückholen.`;
     // Tabs mit Gelöschtem zeigen danach von selbst den nächsten Ordner darüber.
     if (await ask({ title: `${what} löschen?`, list, text, confirm: 'Löschen', danger: true })) run('Wird gelöscht …', async () => {
       progress.value = 0;
       progress.hidden = false;
-      const archived = await client.remove(paths, share => {
+      const archived = await client.remove(own, share => {
         progress.value = share;
         say(`Wird ins Archiv kopiert … ${Math.round(share * 100)} %`);
       });
       selected.clear();
-      return archived ? 'Gelöscht, eine Kopie liegt im Archiv.' : 'Gelöscht. Es gibt keine Kopie im Archiv, weil der Link das Repo „archiv“ nicht erreicht. Zurückholen geht über den Verlauf.';
+      return onlyLinks ? 'Verknüpfung ist entfernt, das Original ist noch da.' : archived ? 'Gelöscht, eine Kopie liegt im Archiv.' : 'Gelöscht. Es gibt keine Kopie im Archiv, weil der Link das Repo „archiv“ nicht erreicht. Zurückholen geht über den Verlauf.';
     });
   }
 

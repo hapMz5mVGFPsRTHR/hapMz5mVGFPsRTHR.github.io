@@ -5,6 +5,7 @@ export const MAX_FILE = 500 * MB;
 export const REPO_LIMIT = 2048 * MB;
 export const PARTS = '.~parts';
 export const KEEP = '.gitkeep';
+const LINK = '.~link~';
 // Verschlüsselter Admin-Bereich: ein unsichtbarer Ordner und die Datei mit dem Schlüssel.
 export const ADMIN = '.admin';
 export const KEY_FILE = '.admin.key';
@@ -38,6 +39,50 @@ export function toItems(repo, blobs) {
   }
   for (const item of items.values()) item.blobs.sort((a, b) => (a.path < b.path ? -1 : 1));
   return [...items.values()];
+}
+
+// Verknüpfung: Ein Ordner, der nur die leere Datei „.~link~<Original>“ enthält, zeigt den Inhalt des Originals.
+// Das Ziel steht im Dateinamen, so reicht die Dateiliste von GitHub, ohne weitere Anfragen.
+export const linkPath = (folder, target) => join(folder, LINK + encodeURIComponent(target));
+export function linkTarget(path) {
+  const name = baseName(path);
+  if (!name.startsWith(LINK)) return null;
+  try {
+    return decodeURIComponent(name.slice(LINK.length));
+  } catch {
+    return null;
+  }
+}
+export const isWithin = (path, folder) => path === folder || path.startsWith(folder + '/');
+
+// Map: verknüpfter Ordner → Original
+export const readLinks = items => new Map(items.filter(i => linkTarget(i.path) !== null).map(i => [parentOf(i.path), linkTarget(i.path)]));
+
+// Wo der Inhalt eines angezeigten Ordners wirklich liegt. Die Grenze fängt Verknüpfungen im Kreis ab.
+export function realFolder(links, path) {
+  for (let i = 0; i < 20; i++) {
+    const link = [...links.keys()].filter(l => isWithin(path, l)).sort((a, b) => b.length - a.length)[0];
+    if (link === undefined) break;
+    path = links.get(link) + path.slice(link.length);
+  }
+  return path;
+}
+// Wo der Eintrag selbst liegt. Bei einer Verknüpfung ist das die Verknüpfung, nicht ihr Original.
+export const realEntry = (links, path) => join(realFolder(links, parentOf(path)), baseName(path));
+
+// Was die Seite zeigt: alle Dateien, dazu der Inhalt der Originale unter jeder Verknüpfung.
+export function expandLinks(items, links) {
+  const real = items.filter(i => linkTarget(i.path) === null);
+  const out = [...real];
+  const visit = (folder, target, seen) => {
+    // Auch ein leeres oder verschwundenes Original bleibt als Ordner sichtbar.
+    out.push({ path: join(folder, KEEP), name: KEEP, size: 0, blobs: [] });
+    for (const i of real) if (i.path.startsWith(target + '/') && i.path !== join(target, KEEP))
+      out.push({ ...i, path: folder + i.path.slice(target.length) });
+    for (const [l, t] of links) if (isWithin(l, target) && !seen.includes(l)) visit(folder + l.slice(target.length), t, [...seen, l]);
+  };
+  for (const [l, t] of links) visit(l, t, [l]);
+  return out;
 }
 
 export function listFolder(items, folder) {
@@ -113,7 +158,7 @@ export function searchFolders(items, query) {
 
 export function cleanName(name) {
   const clean = name.normalize('NFC').trim();
-  if (!clean || /[/\\]/.test(clean) || ['.', '..', '.git', KEEP].includes(clean.toLowerCase()) || clean.endsWith(PARTS) || clean.toLowerCase().startsWith(ADMIN))
+  if (!clean || /[/\\]/.test(clean) || ['.', '..', '.git', KEEP].includes(clean.toLowerCase()) || clean.endsWith(PARTS) || clean.startsWith(LINK) || clean.toLowerCase().startsWith(ADMIN))
     throw new Error(`„${name}“ geht nicht als Name.`);
   return clean;
 }

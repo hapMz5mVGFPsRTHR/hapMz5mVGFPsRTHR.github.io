@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { MB, toItems, listFolder, search, cleanName, uniquePath, makeBatches, previewKind, tagsOf, plainName, withTags, allTags, parseTags, sameFolders, searchFolders } from '../js/tree.js';
+import { MB, toItems, listFolder, search, cleanName, uniquePath, makeBatches, previewKind, tagsOf, plainName, withTags, allTags, parseTags, sameFolders, searchFolders, linkPath, readLinks, realFolder, realEntry, expandLinks } from '../js/tree.js';
 
 const b = (path, size = 1) => ({ path, sha: path, size });
 
@@ -85,4 +85,25 @@ test('Gleiche Ordner und Ordnersuche achten auf Tags', () => {
   assert.deepEqual(allTags(items), ['AIB', 'SEB']);
   assert.deepEqual(searchFolders(items, '[aib]'), ['SE/CN [AIB] [SEB]']);
   assert.deepEqual(search(items, '[SEB]').map(i => i.name), ['a.pdf']);
+});
+
+test('Verknüpfter Ordner zeigt den Inhalt des Originals', () => {
+  const items = toItems('data-1', [b('SEB/CN/a.pdf'), b('SEB/CN/Übung/b.pdf'), b(linkPath('AIB/Netze', 'SEB/CN')), b(linkPath('Alle/AIB', 'AIB')), b('AIB/x.txt')]);
+  const links = readLinks(items);
+  const shown = expandLinks(items, links);
+  assert.deepEqual(listFolder(shown, 'AIB/Netze').files.map(f => f.name), ['a.pdf']);
+  assert.deepEqual(listFolder(shown, 'AIB/Netze').folders, ['Übung']);
+  assert.deepEqual(listFolder(shown, 'Alle/AIB/Netze').files.map(f => f.name), ['a.pdf']);
+  assert.equal(realFolder(links, 'AIB/Netze/Übung'), 'SEB/CN/Übung');
+  assert.equal(realFolder(links, 'Alle/AIB/Netze'), 'SEB/CN');
+  assert.equal(realEntry(links, 'AIB/Netze'), 'AIB/Netze');
+  assert.equal(realEntry(links, 'Alle/AIB/Netze/a.pdf'), 'SEB/CN/a.pdf');
+  assert.throws(() => cleanName('.~link~x'));
+});
+
+test('Verknüpfungen im Kreis hängen die Seite nicht auf', () => {
+  const items = toItems('data-1', [b(linkPath('A/x', 'B')), b(linkPath('B/y', 'A')), b('A/1.txt')]);
+  const links = readLinks(items);
+  assert.ok(expandLinks(items, links).length < 30);
+  assert.equal(typeof realFolder(links, 'A/x/y/x'), 'string');
 });

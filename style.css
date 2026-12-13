@@ -51,7 +51,8 @@ button.danger, button.danger:hover:not(:disabled) { border-color: var(--danger);
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .icon { flex: none; width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
-.icon.folder { color: var(--accent); fill: currentColor; fill-opacity: .2; }
+.icon:is(.folder, .linked) { color: var(--accent); fill: currentColor; fill-opacity: .2; }
+.primary .icon { color: inherit !important; }
 .icon.file { color: var(--muted); }
 .icon.pdf { color: var(--red); }
 .icon.image { color: var(--violet); }
@@ -240,6 +241,7 @@ button.tag[aria-pressed=true] { border-color: var(--accent); background: var(--a
 .tag-list div, .chips { display: flex; flex-wrap: wrap; gap: .375rem; padding: 0 .5rem; }
 .chips { padding: 0; }
 .hint { display: grid; gap: .375rem; padding: .75rem; border: 1px solid var(--amber); border-radius: .5rem; }
+.hint div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .375rem; }
 .hint button { justify-content: flex-start; min-height: 2rem; padding: .125rem .5rem; text-align: left; overflow-wrap: anywhere; }
 
 /* Kopf der Dateiliste zum Sortieren; die Spalten stehen über denen der Zeilen */
